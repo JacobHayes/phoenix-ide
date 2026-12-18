@@ -1,0 +1,28 @@
+events:
+  mcp.call_start:
+    id: int
+    transport: str
+  mcp.call_done:
+    id: int
+    ok: bool
+    corrupt: bool
+  mcp.shutdown_start: {}
+  mcp.shutdown_done: {}
+  mcp.oauth_check:
+    seq: int
+    ok: bool
+  mcp.scenario_done: {}
+
+rules:
+  - id: no-corrupt-reply
+    never: "mcp.call_done{@corrupt:true}"
+  - id: no-oauth-violation
+    never: "mcp.oauth_check{@ok:false}"
+  - id: call-done-after-start
+    always: "mcp.call_done{@id:$i} after mcp.call_start{@id:$i}"
+  - id: call-completes-bounded
+    always: "mcp.call_start{@id:$i} -> within 15s mcp.call_done{@id:$i}"
+  - id: shutdown-completes-bounded
+    always: "mcp.shutdown_start{} -> within 10s mcp.shutdown_done{}"
+  - id: scenario-completes
+    eventually: "mcp.scenario_done{}"

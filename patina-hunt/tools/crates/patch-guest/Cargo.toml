@@ -1,0 +1,13 @@
+[package]
+name = "patch-guest"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+patina-dst = { git = "https://github.com/JacobHayes/patina", branch = "feat/hyp-ephyra-integration" }
+phoenix-tools = { path = "../../../../crates/phoenix-tools" }
+phoenix-core = { path = "../../../../crates/phoenix-core" }
+phoenix-terminal = { path = "../../../../crates/phoenix-terminal" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "fs"] }
+tokio-util = "0.7"

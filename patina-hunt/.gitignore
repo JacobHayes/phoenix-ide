@@ -1,0 +1,9 @@
+target
+phoenix-target
+runs
+patina-out
+*.db
+*.db-shm
+*.db-wal
+*.sock
+Cargo.lock

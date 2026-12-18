@@ -1,0 +1,31 @@
+events:
+  server_ready:
+    recovery_boot: bool
+  turn_started:
+    tools: int
+  cancel_sent:
+    count: int
+  turn_settled:
+    state: string
+  db_checked:
+    conversations: int
+  run_marker_checked:
+    detected: bool
+  sse_checked:
+    events: int
+  recovery_verified:
+    ok: bool
+
+rules:
+  - id: turn-starts-after-ready
+    always: "turn_started{} -> once(server_ready{})"
+  - id: turn-settles-after-start
+    always: "turn_settled{} -> once(turn_started{})"
+  - id: db-checked-after-ready
+    always: "db_checked{} -> once(server_ready{})"
+  - id: run-marker-never-missed
+    never: "run_marker_checked{@detected:false}"
+  - id: saw-server-ready
+    eventually: "server_ready{}"
+  - id: saw-db-checked
+    eventually: "db_checked{}"

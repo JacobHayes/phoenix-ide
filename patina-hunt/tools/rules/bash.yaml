@@ -1,0 +1,18 @@
+events:
+  bash.spawn_ok: { id: int }
+  bash.spawn_err: { id: int }
+  bash.cap_exceeded: { count: int }
+  bash.invalid_json: { id: int }
+  bash.ring_violation: { id: int }
+  bash.leaked_live_handle: { count: int }
+  bash.shutdown_done: { id: int }
+
+rules:
+  - id: live-handle-cap-never-exceeded
+    never: "bash.cap_exceeded{@count:$c}"
+  - id: bash-output-always-valid-json
+    never: "bash.invalid_json{@id:$i}"
+  - id: bash-ring-window-valid
+    never: "bash.ring_violation{@id:$i}"
+  - id: no-leaked-live-handles-after-shutdown
+    never: "bash.leaked_live_handle{@count:$c}"

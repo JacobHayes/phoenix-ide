@@ -1,0 +1,16 @@
+[package]
+name = "ephyra-fuzz"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ephyra = { git = "https://github.com/JacobHayes/ephyra", branch = "feat/patina-integration" }
+phoenix-core = { path = "../../../crates/phoenix-core" }
+phoenix-llm = { path = "../../../crates/phoenix-llm" }
+phoenix-mcp = { path = "../../../crates/phoenix-mcp" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+async-trait = "0.1"
+tokio-stream = "0.1"

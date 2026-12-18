@@ -1,0 +1,31 @@
+# Patina safety & liveness rules for phoenix-db guest runs
+events:
+  integrity_violation: { detail: string }
+  fk_violation: { detail: string }
+  model_violation: { detail: string }
+  close_violation: { detail: string }
+  settlement_violation: { detail: string }
+  workflow_violation: { detail: string }
+  migration_violation: { detail: string }
+
+rules:
+  - id: db_integrity_ok
+    never: "integrity_violation"
+
+  - id: db_fk_ok
+    never: "fk_violation"
+
+  - id: db_model_consistent
+    never: "model_violation"
+
+  - id: db_close_once
+    never: "close_violation"
+
+  - id: db_settlement_invariants
+    never: "settlement_violation"
+
+  - id: db_workflow_invariants
+    never: "workflow_violation"
+
+  - id: db_migration_recoverable
+    never: "migration_violation"

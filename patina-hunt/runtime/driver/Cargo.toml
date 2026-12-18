@@ -1,0 +1,10 @@
+[package]
+name = "phoenix-runtime-driver"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ephyra = { git = "https://github.com/JacobHayes/ephyra", branch = "feat/patina-integration" }
+ephyra-patina = { git = "https://github.com/JacobHayes/patina", branch = "feat/hyp-ephyra-integration" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

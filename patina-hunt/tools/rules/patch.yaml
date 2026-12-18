@@ -1,0 +1,19 @@
+events:
+  patch.init: { step: int }
+  patch.attempt: { step: int }
+  patch.ok: { step: int }
+  patch.err: { step: int }
+  patch.torn_file: { step: int }
+  patch.error_corrupted: { step: int }
+  patch.success_mismatch: { step: int }
+  patch.clipboard_leak: { step: int }
+
+rules:
+  - id: no-torn-file-after-crash
+    never: "patch.torn_file{@step:$s}"
+  - id: no-corrupt-file-on-error
+    never: "patch.error_corrupted{@step:$s}"
+  - id: no-mismatch-on-success
+    never: "patch.success_mismatch{@step:$s}"
+  - id: no-clipboard-leak-on-error
+    never: "patch.clipboard_leak{@step:$s}"
