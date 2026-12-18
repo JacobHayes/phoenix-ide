@@ -921,6 +921,25 @@ fn finalized_round_messages(
     tool_results: Vec<ToolResult>,
     sequence_ids: impl IntoIterator<Item = i64>,
 ) -> Vec<FinalizedToolResult> {
+    if let crate::db::MessageContent::Agent(blocks) = &assistant.content {
+        let tool_use_count = blocks
+            .iter()
+            .filter(|block| matches!(block, phoenix_llm::ContentBlock::ToolUse { .. }))
+            .count();
+        patina_dst::always!(
+            tool_results.len() <= tool_use_count
+                && tool_results.iter().all(|result| {
+                    blocks.iter().any(|block| {
+                        matches!(
+                            block,
+                            phoenix_llm::ContentBlock::ToolUse { id, .. }
+                                if id == &result.tool_use_id
+                        )
+                    })
+                }),
+            "runtime-tool-use-result-pairing-before-commit"
+        );
+    }
     tool_results
         .into_iter()
         .zip(sequence_ids)
@@ -1030,6 +1049,7 @@ async fn forward_tool_outcome(
     let tool_outcome = match tool_rx.await {
         Ok(tool_outcome) => tool_outcome.for_invocation(&tool_use_id),
         Err(_recv_error) => {
+            patina_dst::sometimes!(true, "runtime-tool-outcome-sender-dropped");
             tracing::warn!(
                 tool_use_id = %tool_use_id,
                 generation,
@@ -1042,6 +1062,7 @@ async fn forward_tool_outcome(
             }
         }
     };
+    patina_dst::delay!("runtime-tool-outcome-forward-window");
     let _ = tool_outcome_tx.send((generation, tool_outcome)).await;
 }
 
@@ -1091,10 +1112,13 @@ where
 
     let definitions = tokio::select! {
         biased;
-        () = cancel_token_check.cancelled() => return ToolExecOutcome::Aborted {
-            tool_use_id,
-            reason: crate::state_machine::AbortReason::CancellationRequested,
-        },
+        () = cancel_token_check.cancelled() => {
+            patina_dst::sometimes!(true, "runtime-cancel-during-tool-definitions");
+            return ToolExecOutcome::Aborted {
+                tool_use_id,
+                reason: crate::state_machine::AbortReason::CancellationRequested,
+            };
+        }
         definitions = tool_executor.definitions() => definitions,
     };
     let callable = tool_surface.callable_tools(definitions);
@@ -1121,7 +1145,9 @@ where
         .instrument(span.clone())
         .await;
 
+    patina_dst::delay!("runtime-tool-finish-to-cancel-check");
     if cancel_token_check.is_cancelled() {
+        patina_dst::sometimes!(true, "runtime-cancel-during-tool-execution");
         span.record("outcome", "aborted");
         tracing::info!(parent: &span, conv_id = %conv_id, tool = %tool_name, id = %tool_use_id, "Tool cancelled");
         ToolExecOutcome::Aborted {
@@ -4340,6 +4366,7 @@ where
                     // `tool_use_id`. Drop it. The state machine's id/state gate
                     // remains as defense in depth.
                     if self.tool_outcome_is_stale(generation) {
+                        patina_dst::sometimes!(true, "runtime-stale-tool-outcome-discarded");
                         tracing::debug!(
                             outcome_generation = generation,
                             state = self.state.variant_name(),
@@ -5034,6 +5061,11 @@ where
             return Ok(());
         }
         if matches!(event, Event::UserCancel { .. }) {
+            patina_dst::delay!("runtime-cancel-before-state-check");
+            patina_dst::sometimes!(
+                matches!(self.state, ConvState::ToolExecuting { .. }),
+                "runtime-cancel-during-tool"
+            );
             if let Some(capture) = self.active_llm_attempt.as_ref() {
                 match capture.claim_cancelled() {
                     phoenix_llm::LlmAttemptCancellationClaim::Lost(metrics) => {
@@ -5221,7 +5253,14 @@ where
             let authoritative_event =
                 matches!(current_event, Event::AuthoritativeUserMessage { .. });
             let result = match transition(&self.state, &self.context, current_event) {
-                Ok(r) => r,
+                Ok(r) => {
+                    patina_dst::always!(
+                        !matches!(self.state.step_result(), StepResult::Terminal(_))
+                            || matches!(r.new_state.step_result(), StepResult::Terminal(_)),
+                        "runtime-state-terminal-is-absorbing"
+                    );
+                    r
+                }
                 Err(e) => {
                     // Task 24682: surface a humanised, kind-aware error
                     // payload via SSE, never the raw `Debug` formatting.
@@ -6753,6 +6792,7 @@ where
             self.settle_pending_direct_turn(turn, Box::new(terminal))
                 .await?;
         } else if !state_persisted {
+            patina_dst::delay!("runtime-persist-state-before-commit");
             let storage = self.storage.clone();
             let conversation_id = self.context.conversation_id.clone();
             let state = self.state.clone();
@@ -7945,6 +7985,7 @@ where
             return;
         }
 
+        patina_dst::sometimes!(true, "runtime-cancel-tool-timeout-backstop");
         tracing::warn!(
             conv_id = %self.context.conversation_id,
             tool_id = %tool_use_id,
@@ -12895,6 +12936,7 @@ where
         request: phoenix_core::domain::sm_state::ContinuationSummaryRequest,
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> Result<Option<Event>, String> {
+        patina_dst::sometimes!(true, "runtime-continuation-loop-entered");
         let planning_started = phoenix_time::Instant::now();
         if let Some((window, output)) = route_limits(&self.llm_registry, &self.context) {
             self.context.context_window = window;
@@ -13195,6 +13237,17 @@ where
         let messages = cap_replayed_images(
             project_recent_references(frozen_messages, projection),
             CONTINUATION_MAX_REPLAYED_IMAGES,
+        );
+        patina_dst::always!(
+            messages.iter().all(|msg| {
+                msg.content.iter().all(|block| {
+                    !matches!(
+                        block,
+                        ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
+                    )
+                })
+            }),
+            "runtime-continuation-no-unflattened-tool-blocks"
         );
 
         let fixed_tokens = estimate_text_tokens(&continuation_prompt)
@@ -15384,7 +15437,12 @@ fn rename_without_replacing(source: &Path, target: &Path) -> std::io::Result<()>
     if result == 0 {
         Ok(())
     } else {
-        Err(std::io::Error::last_os_error())
+        let err = std::io::Error::last_os_error();
+        patina_dst::sometimes!(
+            err.kind() == std::io::ErrorKind::AlreadyExists,
+            "runtime-exclusive-rename-contention"
+        );
+        Err(err)
     }
 }
 
@@ -15414,6 +15472,7 @@ fn promote_approved_task_file(cwd: &Path, task_file: &str) -> Result<(), String>
     ));
     let mut last_error = String::new();
     for _ in 0..APPROVED_TASK_STATUS_ATTEMPTS {
+        patina_dst::delay!("runtime-exclusive-rename-retry-window");
         match rename_without_replacing(&source, &target) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {

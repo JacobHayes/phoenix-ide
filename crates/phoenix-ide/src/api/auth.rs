@@ -105,6 +105,10 @@ impl FromRequestParts<AppState> for FederationOwnerAuthenticated {
             .get::<OwnerAuthenticated>()
             .copied()
             .ok_or_else(|| StatusCode::FORBIDDEN.into_response())?;
+        patina_dst::always!(
+            state.password.is_some(),
+            "runtime-auth-federation-owner-requires-password"
+        );
         Ok(Self::new(owner, federation))
     }
 }
@@ -179,6 +183,7 @@ impl SessionStore {
         {
             Ok(valid) => valid,
             Err(e) => {
+                patina_dst::sometimes!(true, "runtime-auth-session-lookup-failed-closed");
                 tracing::warn!(error = %e, "auth session lookup failed; treating token as invalid");
                 false
             }
@@ -244,6 +249,10 @@ impl LoginThrottle {
         if rec.failures >= MAX_FAILURES {
             rec.locked_until = Some(Instant::now() + LOCKOUT_WINDOW);
         }
+        patina_dst::always!(
+            rec.failures < MAX_FAILURES || rec.locked_until.is_some(),
+            "runtime-auth-throttle-locks-at-threshold"
+        );
     }
 
     /// Clear a client's failure record after a successful login.
@@ -580,10 +589,17 @@ pub async fn auth_middleware(
         match origin {
             BrowserOrigin::Allowed => {
                 req.extensions_mut().insert(OwnerAuthenticated);
+                patina_dst::always!(
+                    req.extensions().get::<OwnerAuthenticated>().is_some(),
+                    "runtime-auth-cookie-owner-extension-inserted"
+                );
                 return next.run(req).await;
             }
             BrowserOrigin::Missing if bearer_token(&req).is_some() => {}
-            BrowserOrigin::Missing | BrowserOrigin::Denied => return browser_origin_denied(),
+            BrowserOrigin::Missing | BrowserOrigin::Denied => {
+                patina_dst::sometimes!(true, "runtime-auth-origin-denied");
+                return browser_origin_denied();
+            }
         }
     }
 
@@ -593,18 +609,26 @@ pub async fn auth_middleware(
     match check_bearer_password(&req, password.expose(), &state.login_throttle, &key) {
         BearerCheck::Valid => {
             if origin == BrowserOrigin::Denied {
+                patina_dst::sometimes!(true, "runtime-auth-bearer-origin-denied");
                 return browser_origin_denied();
             }
             req.extensions_mut().insert(OwnerAuthenticated);
+            patina_dst::always!(
+                req.extensions().get::<OwnerAuthenticated>().is_some(),
+                "runtime-auth-owner-extension-inserted"
+            );
             next.run(req).await
         }
-        BearerCheck::LockedOut => (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(
-                serde_json::json!({ "error": "Too many authentication attempts; try again later" }),
-            ),
-        )
-            .into_response(),
+        BearerCheck::LockedOut => {
+            patina_dst::sometimes!(true, "runtime-auth-bearer-locked-out");
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(
+                    serde_json::json!({ "error": "Too many authentication attempts; try again later" }),
+                ),
+            )
+                .into_response()
+        }
         BearerCheck::Invalid | BearerCheck::Absent => (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "Authentication required" })),
@@ -619,6 +643,7 @@ pub async fn peer_auth_middleware(
     next: Next,
 ) -> Response {
     if state.federation().is_none() {
+        patina_dst::sometimes!(true, "runtime-auth-peer-federation-disabled");
         return super::federation::gate::refusal_response();
     }
     let authenticated = bearer_token(&req)
@@ -636,6 +661,10 @@ pub async fn peer_auth_middleware(
     };
 
     if let Some((enrollment, verifier)) = enrollment {
+        patina_dst::always!(
+            state.federation().is_some(),
+            "runtime-auth-peer-requires-federation-enabled"
+        );
         req.extensions_mut().insert(PeerAuthenticated {
             send_authority: phoenix_db::FederationSendAuthority::new(
                 enrollment.caller_instance_id,

@@ -1,9 +1,7 @@
-target
-phoenix-target
-runs
-patina-out
+/runs/
+/templates/
+*.sqlite
 *.db
-*.db-shm
 *.db-wal
+*.db-shm
 *.sock
-Cargo.lock

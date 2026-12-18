@@ -74,7 +74,9 @@ impl Database {
         product: &ProductConversationId,
     ) -> DbResult<RerunnableCloseLookup> {
         let mut tx = self.pool.begin().await?;
-        if in_history_tx(&mut tx, product).await? {
+        let in_history = in_history_tx(&mut tx, product).await?;
+        patina_dst::sometimes!(in_history, "db-rerunnable-close-target-history");
+        if in_history {
             return Ok(RerunnableCloseLookup::History);
         }
         let topology = read_topology_tx(&mut tx, product)
@@ -122,6 +124,15 @@ impl Database {
             });
         }
         tx.commit().await?;
+        patina_dst::always!(
+            participant_ids.contains(&topology.latest.id),
+            "db-rerunnable-close-latest-in-participants"
+        );
+        patina_dst::sometimes!(
+            !creating_ids.is_empty(),
+            "db-rerunnable-close-creating-in-progress"
+        );
+        patina_dst::sometimes!(!scopes.is_empty(), "db-rerunnable-close-has-active-scopes");
         Ok(RerunnableCloseLookup::Open(RerunnableCloseTarget {
             latest_transcript_id: topology.latest.id,
             participant_ids,
@@ -141,8 +152,13 @@ impl Database {
         latest_transcript_id: &str,
         outcome: &str,
     ) -> DbResult<RerunnableCloseFinish> {
+        if patina_dst::buggify!("db-rerunnable-close-pre-begin-yield") {
+            tokio::task::yield_now().await;
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if in_history_tx(&mut tx, product).await? {
+        let already_history = in_history_tx(&mut tx, product).await?;
+        patina_dst::sometimes!(already_history, "db-rerunnable-close-already-history");
+        if already_history {
             return Ok(RerunnableCloseFinish::AlreadyHistory);
         }
         let now = phoenix_time::utc_now();
@@ -152,6 +168,7 @@ impl Database {
         .bind(latest_transcript_id)
         .fetch_one(&mut *tx)
         .await?;
+        patina_dst::always!(sequence >= 1, "db-rerunnable-close-outcome-seq-positive");
         let outcome = Message {
             message_id: format!("close-outcome:{}", uuid::Uuid::new_v4()),
             origin: InputOrigin::UnknownHistorical,
@@ -172,13 +189,22 @@ impl Database {
         .bind(now.to_rfc3339())
         .fetch_all(&mut *tx)
         .await?;
-        crate::list_write::query(
+        let transitioned = crate::list_write::query(
             "UPDATE product_conversations SET ordinary_lifecycle = 'history'
              WHERE id = ?1 AND kind = 'ordinary' AND ordinary_lifecycle = 'open'",
         )
         .bind(product.as_str())
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+        patina_dst::always!(
+            transitioned == 1,
+            "db-rerunnable-close-transitioned-open-to-history"
+        );
+        let _ = patina_dst::delay!(
+            "db-rerunnable-close-pre-commit",
+            std::time::Duration::from_millis(5)
+        );
         tx.commit().await?;
         Ok(RerunnableCloseFinish::Closed {
             archived_conversation_ids,

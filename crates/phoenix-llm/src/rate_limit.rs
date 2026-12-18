@@ -117,7 +117,7 @@ pub fn normalize_credit_depletion(
     credits: &Option<CreditsSnapshot>,
     reached_type: Option<RateLimitReachedType>,
 ) -> Option<RateLimitReachedType> {
-    match (credits, reached_type) {
+    let result = match (credits, reached_type) {
         (
             Some(CreditsSnapshot {
                 unlimited: true, ..
@@ -127,11 +127,29 @@ pub fn normalize_credit_depletion(
                 | RateLimitReachedType::WorkspaceMemberCreditsDepleted,
             ),
         ) => {
+            patina_dst::sometimes!(true, "llm-rate-limit-credit-depletion-normalized");
             tracing::warn!("ignoring contradictory Codex credit depletion for unlimited credits");
             None
         }
         (_, reached_type) => reached_type,
-    }
+    };
+    patina_dst::always!(
+        !(matches!(
+            credits,
+            Some(CreditsSnapshot {
+                unlimited: true,
+                ..
+            })
+        ) && matches!(
+            result,
+            Some(
+                RateLimitReachedType::WorkspaceOwnerCreditsDepleted
+                    | RateLimitReachedType::WorkspaceMemberCreditsDepleted
+            )
+        )),
+        "llm-rate-limit-unlimited-not-depleted"
+    );
+    result
 }
 
 /// Normalize the account-wide payload returned by Codex's authenticated usage endpoint.
@@ -188,6 +206,7 @@ pub fn quota_from_codex_usage_payload(value: &serde_json::Value) -> Option<Quota
     {
         return None;
     }
+    patina_dst::sometimes!(true, "llm-rate-limit-usage-payload");
     Some(QuotaDetails {
         plan_type: payload.plan_type,
         resets_at: None,
@@ -297,6 +316,7 @@ pub fn quota_from_codex_response_headers(headers: &HeaderMap) -> Option<QuotaDet
         || limit_id.is_some()
         || limit_name.is_some()
         || promo_message.is_some();
+    patina_dst::sometimes!(any_data, "llm-rate-limit-headers-parsed");
     if !any_data {
         return None;
     }
@@ -356,7 +376,12 @@ pub fn parse_rate_limit_for_limit(
 }
 
 fn canonical_limit_id(value: &str) -> String {
-    value.trim().to_ascii_lowercase().replace('_', "-")
+    let result = value.trim().to_ascii_lowercase().replace('_', "-");
+    patina_dst::always!(
+        !result.contains('_') && result == result.trim(),
+        "llm-rate-limit-canonical-id"
+    );
+    result
 }
 
 pub fn parse_active_limit(headers: &HeaderMap) -> Option<String> {
@@ -430,6 +455,7 @@ fn parse_rate_limit_window(
     let has_data =
         used_percent != 0.0 || window_minutes.is_some_and(|m| m != 0) || resets_at.is_some();
 
+    patina_dst::always!(used_percent.is_finite(), "llm-rate-limit-window-finite");
     has_data.then_some(RateLimitWindow {
         used_percent,
         window_minutes,

@@ -22,7 +22,10 @@ const EXTRA_BUDGET: Duration = Duration::from_secs(30);
 
 struct Left {
     attempts: u32,
+    max_attempts: u32,
+    attempts_used: u32,
     budget: Duration,
+    max_budget: Duration,
     /// The settlement has had a connection it may have written on.
     issued: bool,
 }
@@ -54,7 +57,10 @@ impl SettlementWait {
         Self {
             left: Arc::new(Mutex::new(Left {
                 attempts,
+                max_attempts: attempts,
+                attempts_used: 0,
                 budget,
+                max_budget: budget,
                 issued: false,
             })),
             ended,
@@ -63,23 +69,46 @@ impl SettlementWait {
 
     fn next_attempt(&self) -> Option<Duration> {
         let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
-        if left.issued || left.attempts == 0 || left.budget.is_zero() || self.ended.is_cancelled() {
+        let budget_exhausted = left.attempts == 0 || left.budget.is_zero();
+        let cancelled = self.ended.is_cancelled();
+        patina_dst::sometimes!(budget_exhausted, "db-settlement-budget-exhausted");
+        patina_dst::sometimes!(cancelled, "db-settlement-cancelled-before-retry");
+        if left.issued || budget_exhausted || cancelled {
             return None;
         }
+        let prev_attempts = left.attempts;
+        let prev_used = left.attempts_used;
         left.attempts -= 1;
+        left.attempts_used += 1;
+        patina_dst::always!(!left.issued, "db-settlement-no-write-before-wait");
+        patina_dst::always!(
+            left.attempts < prev_attempts
+                && left.attempts_used > prev_used
+                && left.attempts_used <= left.max_attempts
+                && left.attempts + left.attempts_used == left.max_attempts,
+            "db-settlement-attempts-monotonic"
+        );
+        patina_dst::always!(
+            !left.budget.is_zero() && left.budget <= left.max_budget,
+            "db-settlement-budget-within-bound"
+        );
         Some(left.budget)
     }
 
     fn issue(&self) {
-        self.left
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .issued = true;
+        let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+        left.issued = true;
+        patina_dst::always!(left.issued, "db-settlement-issued-sticky");
     }
 
     fn spend(&self, spent: Duration) {
         let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+        let prev_budget = left.budget;
         left.budget = left.budget.saturating_sub(spent);
+        patina_dst::always!(
+            left.budget <= prev_budget && left.budget <= left.max_budget,
+            "db-settlement-budget-monotonic"
+        );
     }
 }
 
@@ -121,34 +150,64 @@ async fn settlement_connection(
 ) -> Result<PoolConnection<Sqlite>, sqlx::Error> {
     ACCOUNTED
         .scope((), async {
+            if patina_dst::buggify!("db-settlement-acquire-yield") {
+                tokio::task::yield_now().await;
+            }
+            let _ = patina_dst::delay!("db-settlement-acquire-window", Duration::from_millis(10));
             let mut outcome = pool.acquire().await;
             let Ok(wait) = SETTLEMENT.try_with(SettlementWait::clone) else {
                 return outcome;
             };
+            let mut retries_this_call: u32 = 0;
             while matches!(outcome, Err(sqlx::Error::PoolTimedOut)) {
                 let Some(budget) = wait.next_attempt() else {
                     break;
                 };
+                retries_this_call = retries_this_call.saturating_add(1);
                 tracing::warn!(
                     remaining_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
                     "a settlement has no connection yet; waiting again before anything is written"
                 );
                 observer.settlement_retry_began();
+                let (total_began, inflight_began) = observer.settlement_retries();
+                patina_dst::always!(
+                    inflight_began >= 1 && inflight_began <= total_began,
+                    "db-settlement-observer-began-accounting"
+                );
                 let retrying = Retrying(observer);
+                if patina_dst::buggify!("db-settlement-retry-yield") {
+                    tokio::task::yield_now().await;
+                }
+                let _ =
+                    patina_dst::delay!("db-settlement-retry-backoff", Duration::from_millis(25));
                 let started = phoenix_time::timer::Instant::now();
+                let mut cancelled_during_wait = false;
                 outcome = tokio::select! {
                     biased;
-                    () = wait.ended.cancelled() => Err(sqlx::Error::PoolTimedOut),
+                    () = wait.ended.cancelled() => {
+                        cancelled_during_wait = true;
+                        Err(sqlx::Error::PoolTimedOut)
+                    }
                     acquired = phoenix_time::timer::timeout(budget, pool.acquire()) => {
                         acquired.unwrap_or(Err(sqlx::Error::PoolTimedOut))
                     }
                 };
+                patina_dst::sometimes!(
+                    cancelled_during_wait,
+                    "db-settlement-cancelled-during-wait"
+                );
                 wait.spend(started.elapsed());
                 drop(retrying);
+                let (total_ended, inflight_ended) = observer.settlement_retries();
+                patina_dst::always!(
+                    inflight_ended <= total_ended && total_ended >= total_began,
+                    "db-settlement-observer-ended-accounting"
+                );
                 if outcome.is_ok() {
                     tracing::warn!("a settlement got its connection after waiting again");
                 }
             }
+            patina_dst::sometimes!(retries_this_call > 0, "db-settlement-retry-hit");
             outcome
         })
         .await

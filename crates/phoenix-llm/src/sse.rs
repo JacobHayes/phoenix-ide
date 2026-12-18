@@ -97,6 +97,10 @@ impl EventAssembler {
                 limit: self.max_event_bytes,
             });
         }
+        patina_dst::always!(
+            self.pending_bytes <= self.max_event_bytes,
+            "llm-sse-pending-bytes-bounded"
+        );
         Ok(None)
     }
 
@@ -112,6 +116,11 @@ impl EventAssembler {
         let event_type = std::mem::take(&mut self.event_type);
         let lines = std::mem::take(&mut self.data_lines);
         self.pending_bytes = 0;
+        patina_dst::always!(
+            self.event_type.is_empty() && self.data_lines.is_empty() && self.pending_bytes == 0,
+            "llm-sse-dispatch-resets-state"
+        );
+        patina_dst::sometimes!(lines.len() > 1, "llm-sse-multiline-data");
         lines.iter().any(|line| !line.is_empty()).then(|| SseEvent {
             event_type,
             data: lines.join("\n"),
@@ -167,7 +176,7 @@ impl SseParser {
         let mut events = Vec::new();
         let mut event_error = None;
         let assembler = &mut self.assembler;
-        let split = self.splitter.push(bytes, |line| {
+        let mut on_line = |line: &[u8]| {
             if event_error.is_some() {
                 return;
             }
@@ -178,10 +187,22 @@ impl SseParser {
                 Ok(None) => {}
                 Err(error) => event_error = Some(error),
             }
-        });
+        };
+        let split = if patina_dst::buggify!("llm-sse-chunk-split") && bytes.len() > 1 {
+            let mid = bytes.len() / 2;
+            self.splitter
+                .push(&bytes[..mid], &mut on_line)
+                .and_then(|()| self.splitter.push(&bytes[mid..], &mut on_line))
+        } else {
+            self.splitter.push(bytes, on_line)
+        };
         match event_error.map_or(split, Err) {
-            Ok(()) => Ok(events),
+            Ok(()) => {
+                patina_dst::always!(self.failed.is_none(), "llm-sse-failed-sticky");
+                Ok(events)
+            }
             Err(error) => {
+                patina_dst::sometimes!(true, "llm-sse-limit-exceeded");
                 self.failed = Some(error);
                 self.assembler.clear();
                 Err(error)
@@ -191,12 +212,17 @@ impl SseParser {
 
     /// Content-free parser counters safe for operational logging.
     pub fn diagnostics(&self) -> SseDiagnostics {
+        let pending_data_len = self.assembler.pending_data_len();
+        patina_dst::always!(
+            pending_data_len <= self.assembler.pending_bytes,
+            "llm-sse-diagnostics-consistent"
+        );
         SseDiagnostics {
             chunk_count: self.chunk_count,
             bytes_received: self.bytes_received,
             buffered_bytes: self.splitter.buffered_len(),
             pending_event_type_len: self.assembler.event_type.len(),
-            pending_data_len: self.assembler.pending_data_len(),
+            pending_data_len,
         }
     }
 
@@ -204,7 +230,9 @@ impl SseParser {
     /// blank line (lenient — some servers omit the final blank). An
     /// unterminated final line is a torn read and is discarded.
     pub fn finish(mut self) -> Vec<SseEvent> {
-        self.assembler.dispatch().into_iter().collect()
+        let events: Vec<SseEvent> = self.assembler.dispatch().into_iter().collect();
+        patina_dst::sometimes!(!events.is_empty(), "llm-sse-finish-flushed");
+        events
     }
 }
 

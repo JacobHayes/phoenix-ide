@@ -232,7 +232,9 @@ pub async fn append_request_tx(
     if installation == GoalExecutionInstallation::Disabled {
         return Err(GoalRequestError::Disabled);
     }
-    if let Some(retained) = retained_request_tx(tx, installation, intent).await? {
+    let retained = retained_request_tx(tx, installation, intent).await?;
+    patina_dst::sometimes!(retained.is_some(), "db-goal-request-append-replay");
+    if let Some(retained) = retained {
         return Ok(retained);
     }
     let limit: Option<i64> =
@@ -249,6 +251,10 @@ pub async fn append_request_tx(
     .fetch_one(&mut **tx)
     .await?;
     let ordinal = next_ordinal(used, limit)?;
+    patina_dst::always!(
+        ordinal > used && ordinal <= limit.get(),
+        "db-goal-request-ordinal-monotonic-bounded"
+    );
     let (cause, predecessor, summary) = cause_parts(intent.cause());
     sqlx::query(
         "INSERT INTO conversation_goal_requests
@@ -296,6 +302,10 @@ pub async fn checkpoint_request_tx(
     let retained = retained_request_tx(tx, installation, intent)
         .await?
         .ok_or(GoalRequestError::Conflict)?;
+    patina_dst::sometimes!(
+        retained.checkpoint.is_some(),
+        "db-goal-request-checkpoint-replay"
+    );
     if let Some(previous) = retained.checkpoint {
         return if &previous == checkpoint {
             Ok(())
@@ -303,6 +313,10 @@ pub async fn checkpoint_request_tx(
             Err(GoalRequestError::Conflict)
         };
     }
+    patina_dst::sometimes!(
+        retained.live_turn_id.is_none(),
+        "db-goal-request-checkpoint-detached"
+    );
     if retained.live_turn_id.is_none() {
         return Err(GoalRequestError::Detached);
     }
@@ -314,6 +328,10 @@ pub async fn checkpoint_request_tx(
     if !live_claim {
         return Err(GoalRequestError::Detached);
     }
+    let _ = patina_dst::delay!(
+        "db-goal-request-checkpoint-pre-insert",
+        std::time::Duration::from_millis(5)
+    );
     sqlx::query("INSERT INTO conversation_goal_request_checkpoints (request_id,checkpoint_key) VALUES (?,?)")
         .bind(intent.id().as_str()).bind(checkpoint.as_str()).execute(&mut **tx).await?;
     Ok(())

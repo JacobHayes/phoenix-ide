@@ -113,6 +113,10 @@ impl RingBuffer {
         if self.partial.is_empty() {
             None
         } else {
+            patina_dst::sometimes!(
+                std::str::from_utf8(&self.partial).is_err(),
+                "tools-bash-ring-partial-utf8-split"
+            );
             Some(String::from_utf8_lossy(&self.partial).into_owned())
         }
     }
@@ -169,7 +173,12 @@ impl RingBuffer {
     pub fn append(&mut self, mut data: &[u8]) {
         // Monotonic output total counts every byte the process wrote,
         // independent of line framing, eviction, or partial buffering.
+        let prev_total = self.total_bytes_appended;
         self.total_bytes_appended = self.total_bytes_appended.saturating_add(data.len() as u64);
+        patina_dst::always!(
+            self.total_bytes_appended >= prev_total,
+            "tools-bash-ring-total-bytes-monotonic"
+        );
 
         while let Some(nl) = memchr(b'\n', data) {
             let (head, rest) = data.split_at(nl);
@@ -186,10 +195,18 @@ impl RingBuffer {
             // grow `partial` past the cap. Flush it as an ordinary line
             // (monotonic offset preserved) so the eviction cap reclaims it.
             if self.partial.len() > MAX_PARTIAL_BYTES {
+                patina_dst::sometimes!(true, "tools-bash-ring-partial-cap-flush");
                 let line_bytes = std::mem::take(&mut self.partial);
                 self.push_line(line_bytes);
             }
         }
+        patina_dst::always!(
+            self.partial.len() <= MAX_PARTIAL_BYTES,
+            "tools-bash-ring-partial-bounded",
+            "partial_len={} cap={}",
+            self.partial.len(),
+            MAX_PARTIAL_BYTES
+        );
     }
 
     /// Flush any held partial bytes as a final line. Used on EOF when the
@@ -203,6 +220,7 @@ impl RingBuffer {
     }
 
     fn push_line(&mut self, bytes: Vec<u8>) {
+        let prev_next = self.next_offset;
         let line = RingLine {
             offset: self.next_offset,
             bytes,
@@ -211,12 +229,38 @@ impl RingBuffer {
         self.next_offset += 1;
         self.lines.push_back(line);
         self.evict_to_cap();
+        patina_dst::always!(
+            self.next_offset == prev_next + 1,
+            "tools-bash-ring-offset-monotonic"
+        );
+        patina_dst::always!(
+            self.start_offset <= self.next_offset,
+            "tools-bash-ring-start-le-next",
+            "start={} next={}",
+            self.start_offset,
+            self.next_offset
+        );
+        patina_dst::always!(
+            self.lines.len() <= 1
+                || (self.bytes_used <= self.bytes_cap && self.lines.len() <= self.bytes_cap),
+            "tools-bash-ring-capacity-bound",
+            "bytes_used={} lines={} cap={}",
+            self.bytes_used,
+            self.lines.len(),
+            self.bytes_cap
+        );
+        patina_dst::always!(
+            self.lines.front().map_or(self.next_offset, |l| l.offset) == self.start_offset,
+            "tools-bash-ring-start-offset-matches-front"
+        );
     }
 
     fn evict_to_cap(&mut self) {
+        let mut evicted_any = false;
         while (self.bytes_used > self.bytes_cap || self.lines.len() > self.bytes_cap)
             && self.lines.len() > 1
         {
+            let prev_start = self.start_offset;
             let evicted = self
                 .lines
                 .pop_front()
@@ -226,7 +270,16 @@ impl RingBuffer {
             // After pop_front, lines.front() is the new oldest (the deque
             // had at least 2 lines).
             self.start_offset = self.lines.front().map_or(self.next_offset, |l| l.offset);
+            patina_dst::always!(
+                self.start_offset > prev_start,
+                "tools-bash-ring-evict-advances-start",
+                "prev={} next={}",
+                prev_start,
+                self.start_offset
+            );
+            evicted_any = true;
         }
+        patina_dst::sometimes!(evicted_any, "tools-bash-ring-wrap-evict");
     }
 
     /// Read the last `n` lines (or all lines if fewer than `n` exist).
@@ -260,6 +313,13 @@ impl RingBuffer {
         // by definition served from a ring with content missing
         // before it, and the agent must be told.
         let truncated_before = self.start_offset > 0;
+        patina_dst::always!(
+            view_start <= self.next_offset,
+            "tools-bash-ring-tail-view-bounds",
+            "start={} end={}",
+            view_start,
+            self.next_offset
+        );
         WindowView {
             start_offset: view_start,
             end_offset: self.next_offset,
@@ -281,10 +341,12 @@ impl RingBuffer {
             .cloned()
             .collect();
         let view_start = lines.first().map_or(effective_start, |l| l.offset);
+        let truncated_before = since < self.start_offset;
+        patina_dst::sometimes!(truncated_before, "tools-bash-ring-since-truncated");
         WindowView {
             start_offset: view_start,
             end_offset: self.next_offset,
-            truncated_before: since < self.start_offset,
+            truncated_before,
             lines,
         }
     }

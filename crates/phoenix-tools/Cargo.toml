@@ -99,8 +99,10 @@ thiserror = { workspace = true }
 
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+patina-dst.workspace = true
 
 [dev-dependencies]
+ephyra = { workspace = true }
 phoenix-time = { workspace = true, features = ["test-support"] }
 # Browser managers in tests use private state, never the real Phoenix home.
 phoenix-browser = { workspace = true, features = ["test-support"] }

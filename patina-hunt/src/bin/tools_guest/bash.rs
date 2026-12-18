@@ -68,13 +68,9 @@ fn check_ring_window(val: &serde_json::Value, id: i64) {
     }
 }
 
-fn main() {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--bash-launch-v1")) {
-        phoenix_tools::bash::launch_protocol::early_exec_from_stdin();
-    }
-    let args: Vec<String> = std::env::args().collect();
-    let scenario = parse_arg(&args, "--scenario").unwrap_or_else(|| "mixed".to_string());
-    let concurrency: usize = parse_arg(&args, "--concurrency")
+pub fn run(args: &[String]) {
+    let scenario = parse_arg(args, "--scenario").unwrap_or_else(|| "mixed".to_string());
+    let concurrency: usize = parse_arg(args, "--concurrency")
         .and_then(|s| s.parse().ok())
         .unwrap_or(4);
     let plant_bug = args.iter().any(|a| a == "--plant-bug");

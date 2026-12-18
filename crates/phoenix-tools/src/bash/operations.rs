@@ -692,7 +692,15 @@ async fn run_run_with_identity_probe_mode(
         }
     };
 
-    let ring_bytes_cap = registry.ring_bytes_cap();
+    let ring_bytes_cap = if patina_dst::buggify!("tools-bash-ring-cap-pressure") {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            (patina_dst::knob!("tools-bash-ring-cap-bytes", 256, 32, 512) as usize)
+                .min(registry.ring_bytes_cap())
+        }
+    } else {
+        registry.ring_bytes_cap()
+    };
     let launched = spawn_child_with_identity_probe_protocol(
         cmd,
         label.clone(),
@@ -1523,8 +1531,17 @@ async fn read_pipe_to_ring<R>(
         // wins and we flush the held partial as an ordinary line so `since`/
         // `tail` reads (which return complete lines only) can observe it.
         // This reuses the existing reader task — no per-handle timer thread.
+        let chunk_cap = if patina_dst::buggify!("tools-bash-small-read-chunk") {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                (patina_dst::knob!("tools-bash-read-chunk-size", 4096, 1, 16) as usize)
+                    .min(buf.len())
+            }
+        } else {
+            buf.len()
+        };
         let read_result = tokio::select! {
-            r = pipe.read(&mut buf) => Some(r),
+            r = pipe.read(&mut buf[..chunk_cap]) => Some(r),
             () = phoenix_time::timer::sleep(idle_flush) => None,
         };
         let Some(read_result) = read_result else {
@@ -1533,6 +1550,7 @@ async fn read_pipe_to_ring<R>(
             if let HandleState::Live(live) = state.as_ref() {
                 let mut ring = live.ring.lock().await;
                 if ring.has_partial() {
+                    patina_dst::sometimes!(true, "tools-bash-reader-idle-flush");
                     ring.flush_partial();
                     if let Some(reporter) = &progress_reporter {
                         reporter.maybe_emit(&handle, &ring, true);
@@ -1596,6 +1614,14 @@ fn suffix_within_bytes(text: &str, max_bytes: usize) -> String {
     while start < text.len() && !text.is_char_boundary(start) {
         start += 1;
     }
+    patina_dst::always!(
+        text.is_char_boundary(start) && text.len() - start <= max_bytes,
+        "tools-bash-suffix-char-boundary",
+        "start={} len={} max={}",
+        start,
+        text.len(),
+        max_bytes
+    );
     text.get(start..).unwrap_or_default().to_string()
 }
 
@@ -1876,15 +1902,19 @@ async fn drain_then_transition_to_terminal(
         }
         failure
     };
-    let drain_reason = match phoenix_time::timer::timeout(READER_DRAIN_TIMEOUT, drain).await {
-        Ok(reason) => reason,
-        Err(_) => Some("reader drain timed out".to_string()),
-    };
+    let drain_reason =
+        if let Ok(reason) = phoenix_time::timer::timeout(READER_DRAIN_TIMEOUT, drain).await {
+            reason
+        } else {
+            patina_dst::sometimes!(true, "tools-bash-waiter-drain-timeout");
+            Some("reader drain timed out".to_string())
+        };
     if let Some(reporter) = &context.progress_reporter {
         reporter.maybe_emit_handle(handle, true).await;
         reporter.deactivate();
     }
 
+    let _ = patina_dst::delay!("tools-bash-waiter-reap-delay", Duration::from_millis(50));
     let elapsed = started_at.elapsed();
     if handle
         .transition_to_terminal(cause.clone(), elapsed, finished_at, TOMBSTONE_TAIL_LINES)
@@ -1973,12 +2003,14 @@ async fn race_run_response(
     tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => {
+            patina_dst::sometimes!(true, "tools-bash-run-cancel-race");
             // Run cancellation: treat as still_running — the agent
             // can choose to peek/kill the handle later. We do not
             // proactively kill: that's what kill is for.
             background_run_response(&handle, started.elapsed(), &read_args, cmd).await
         }
         Ok(()) = exit_rx.changed() => {
+            patina_dst::sometimes!(true, "tools-bash-run-exit-within-wait");
             // Process exited (or waiter panicked). Either way, build the
             // appropriate response from current state.
             terminal_or_panic_response(&handle, &read_args, true, false, Some(cmd)).await
@@ -2021,6 +2053,7 @@ async fn run_wait(
     // terminal watch update already published (ADR-002 / `wait` rules in
     // `specs/bash/bash.allium`).
     if handle.state().await.is_terminal() {
+        patina_dst::sometimes!(true, "tools-bash-wait-tombstone-fastpath");
         return shape_handle_response(&handle, &read_args, ResponseKind::Wait, None).await;
     }
 
@@ -2039,6 +2072,7 @@ async fn run_wait(
     let response = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => {
+            patina_dst::sometimes!(true, "tools-bash-wait-cancel-race");
             still_running_response(&handle, started.elapsed(), &read_args, &handle.cmd, BashCommandEcho::Include).await
         }
         Ok(()) = exit_rx.changed() => {
@@ -2094,6 +2128,7 @@ async fn run_kill(
     let state = handle.state().await;
     let pgid = match state.as_ref() {
         HandleState::Tombstoned(_) => {
+            patina_dst::sometimes!(true, "tools-bash-kill-already-terminal");
             return shape_handle_response(
                 &handle,
                 &ReadArgs::default(),
@@ -2111,6 +2146,7 @@ async fn run_kill(
 
     // Send the signal EXACTLY ONCE (REQ-BASH-003).
     send_signal_to_group(pgid, signal);
+    let _ = patina_dst::delay!("tools-bash-kill-race-delay", Duration::from_millis(25));
 
     let progress_reporter = ctx
         .bash_progress_sink()
@@ -2127,6 +2163,7 @@ async fn run_kill(
     tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => {
+            patina_dst::sometimes!(true, "tools-bash-kill-cancel-race");
             // Cancellation during kill: surface current state as a kill response.
             shape_handle_response(
                 &handle,
@@ -2147,6 +2184,7 @@ async fn run_kill(
             .await
         }
         () = phoenix_time::timer::sleep(kill_response_timeout) => {
+            patina_dst::sometimes!(true, "tools-bash-kill-timeout-pending");
             // Mark kill_pending_kernel via the foundation helper.
             // The waiter task remains alive — a late exit will eventually
             // demote the handle to tombstoned.
@@ -2612,6 +2650,13 @@ pub(crate) fn read_window_from_tombstone(
         // does not include the earliest tombstone line.
         let truncated_before =
             earliest_offset > 0 || kept.first().map_or(view_start, |l| l.offset) > earliest_offset;
+        patina_dst::always!(
+            view_start <= next_offset,
+            "tools-bash-tombstone-view-bounds",
+            "start={} end={}",
+            view_start,
+            next_offset
+        );
         WindowView {
             start_offset: view_start,
             end_offset: next_offset,

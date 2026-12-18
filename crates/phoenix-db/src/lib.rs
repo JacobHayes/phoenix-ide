@@ -13953,8 +13953,11 @@ impl Database {
         // Take the SQLite write reservation before inspecting the conversation
         // watermark. Allocation and insert therefore form one serialized write
         // boundary; concurrent appenders cannot select the same next sequence.
+        if patina_dst::buggify!("db-add-message-pre-begin-yield") {
+            tokio::task::yield_now().await;
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(mut existing) = sqlx::query(
+        let existing = sqlx::query(
             "SELECT message_id, conversation_id, sequence_id, message_type, content,
                     display_data, usage_data, created_at, origin_kind, origin_product_conversation_id, origin_transcript_id, origin_subscription_event_id, origin_source_instance_id, origin_source_message_id, origin_source_tool_use_id, origin_slack_request_id, origin_reminder_id
              FROM messages WHERE message_id = ?1",
@@ -13962,8 +13965,9 @@ impl Database {
         .bind(message_id)
         .try_map(parse_message_row)
         .fetch_optional(&mut *tx)
-        .await?
-        {
+        .await?;
+        patina_dst::sometimes!(existing.is_some(), "db-add-message-idempotent-replay");
+        if let Some(mut existing) = existing {
             message_attachments::hydrate(&mut tx, std::slice::from_mut(&mut existing)).await?;
             let exact = existing.conversation_id == conversation_id
                 && existing.origin == phoenix_core::domain::db_schema::InputOrigin::SystemGenerated
@@ -13971,6 +13975,7 @@ impl Database {
                 && existing.content == *content
                 && existing.display_data.as_ref() == display_data
                 && existing.usage_data.as_ref() == usage_data;
+            patina_dst::sometimes!(!exact, "db-add-message-conflict");
             tx.rollback().await?;
             if exact {
                 return Ok(existing);
@@ -13997,12 +14002,17 @@ impl Database {
         .fetch_one(&mut *tx)
         .await?;
         let sequence_id: i64 = inserted.try_get("sequence_id")?;
+        patina_dst::always!(sequence_id >= 1, "db-add-message-seq-positive");
         message_attachments::insert(&mut tx, message_id, content).await?;
         crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
             .bind(now.to_rfc3339())
             .bind(conversation_id)
             .execute(&mut *tx)
             .await?;
+        let _ = patina_dst::delay!(
+            "db-add-message-pre-commit",
+            std::time::Duration::from_millis(5)
+        );
         tx.commit().await?;
 
         let message = Message {
@@ -14052,6 +14062,7 @@ impl Database {
         obligation: &workflow::DirectTurnTerminalObligationInput,
     ) -> DbResult<Message> {
         let now = phoenix_time::utc_now();
+        patina_dst::always!(sequence_id >= 1, "db-add-message-terminal-seq-positive");
         let msg_type = content.message_type();
         let content_str = serde_json::to_string(&content.to_stored_json()).unwrap();
         let display_str = display_data.map(|value| serde_json::to_string(value).unwrap());
@@ -14079,6 +14090,9 @@ impl Database {
             .bind(conversation_id)
             .execute(&mut *tx)
             .await?;
+        if patina_dst::buggify!("db-add-message-terminal-pre-commit-yield") {
+            tokio::task::yield_now().await;
+        }
         tx.commit().await?;
         let message = Message {
             origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,

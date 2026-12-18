@@ -414,6 +414,10 @@ impl DormantGitRepositoryReadinessReceiptClaim {
             lifecycle.readiness_claim = None;
             lifecycle.consumed_readiness_marker = Some(self.receipt.marker.clone());
         }
+        patina_dst::always!(
+            lifecycle.readiness_claim.is_none(),
+            "db-git-reconcile-readiness-claim-cleared"
+        );
         self.finalized = true;
     }
 }
@@ -466,6 +470,7 @@ pub(crate) async fn validate_dormant_git_repository_readiness(
     match (validation, rollback, restore) {
         (Ok(inspection), Ok(()), Ok(())) => {
             guard.disarm();
+            patina_dst::always!(!guard.armed, "db-git-reconcile-query-only-restored");
             let DormantGitRepositoryReadinessInspection {
                 diagnostics,
                 applied_ledger,
@@ -845,7 +850,12 @@ impl Database {
         }
         let state = self.dormant_git_repository_catchup_authority_state.clone();
         let mut lifecycle = state.lifecycle.lock().expect("lifecycle mutex poisoned");
-        if lifecycle.catchup_in_progress.is_some() {
+        let catchup_active = lifecycle.catchup_in_progress.is_some();
+        patina_dst::sometimes!(
+            catchup_active,
+            "db-git-reconcile-readiness-blocked-by-catchup"
+        );
+        if catchup_active {
             return Err(DbError::DormantGitRepositoryReadinessCatchupInProgress);
         }
         let is_latest_completed = lifecycle
@@ -856,9 +866,14 @@ impl Database {
             .consumed_readiness_marker
             .as_ref()
             .is_some_and(|marker| Arc::ptr_eq(marker, &receipt.marker));
+        patina_dst::sometimes!(is_consumed, "db-git-reconcile-readiness-receipt-reused");
         if !is_latest_completed || lifecycle.readiness_claim.is_some() || is_consumed {
             return Err(DbError::DormantGitRepositoryReadinessReceiptOperationMismatch);
         }
+        patina_dst::always!(
+            lifecycle.readiness_claim.is_none() && lifecycle.catchup_in_progress.is_none(),
+            "db-git-reconcile-readiness-claim-exclusive"
+        );
         lifecycle.readiness_claim = Some(receipt.marker.clone());
         drop(lifecycle);
         Ok(DormantGitRepositoryReadinessReceiptClaim {
@@ -970,18 +985,28 @@ pub(crate) async fn catch_up_dormant_git_repositories(
             .lifecycle
             .lock()
             .expect("lifecycle mutex poisoned");
-        if lifecycle.readiness_claim.is_some() {
+        let blocked_by_readiness = lifecycle.readiness_claim.is_some();
+        patina_dst::sometimes!(
+            blocked_by_readiness,
+            "db-git-reconcile-catchup-blocked-by-readiness"
+        );
+        if blocked_by_readiness {
             return Err(DbError::DormantGitRepositoryCatchupBlockedByReadinessClaim);
         }
         let matches_current = lifecycle
             .current_marker
             .as_ref()
             .is_some_and(|marker| Arc::ptr_eq(marker, &permit.marker));
+        patina_dst::sometimes!(!matches_current, "db-git-reconcile-catchup-stale-permit");
         if !matches_current {
             return Err(DbError::DormantGitRepositoryCatchupStaleOperation);
         }
         lifecycle.current_marker = None;
         lifecycle.catchup_in_progress = Some(permit.marker.clone());
+        patina_dst::always!(
+            lifecycle.current_marker.is_none() && lifecycle.catchup_in_progress.is_some(),
+            "db-git-reconcile-catchup-marker-consumed"
+        );
         DormantGitRepositoryCatchupInProgressGuard {
             state: db.dormant_git_repository_catchup_authority_state.clone(),
             marker: permit.marker.clone(),
@@ -996,6 +1021,13 @@ pub(crate) async fn catch_up_dormant_git_repositories(
     let result = catch_up_dormant_git_repositories_tx(&mut tx).await;
     match result {
         Ok(stats) => {
+            if patina_dst::buggify!("db-git-reconcile-pre-commit-yield") {
+                tokio::task::yield_now().await;
+            }
+            let _ = patina_dst::delay!(
+                "db-git-reconcile-pre-commit",
+                std::time::Duration::from_millis(5)
+            );
             tx.commit().await?;
             db.record_completed_dormant_git_repository_catchup(&receipt.marker);
             drop(catchup_guard);
@@ -1087,6 +1119,18 @@ async fn catch_up_dormant_git_repositories_tx(
         stats.deleted_git_repositories += 1;
     }
 
+    patina_dst::sometimes!(
+        stats.inserted_git_repositories > 0,
+        "db-git-reconcile-inserted-repos"
+    );
+    patina_dst::sometimes!(
+        stats.replaced_work_scope_attachments > 0,
+        "db-git-reconcile-replaced-attachments"
+    );
+    patina_dst::sometimes!(
+        stats.deleted_work_scope_attachments > 0 || stats.deleted_git_repositories > 0,
+        "db-git-reconcile-pruned-stale"
+    );
     Ok(stats)
 }
 

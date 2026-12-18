@@ -490,6 +490,7 @@ impl SpawnReservation {
 impl Drop for SpawnReservation {
     fn drop(&mut self) {
         if self.launched && !self.registered {
+            patina_dst::sometimes!(true, "tools-bash-registry-unregistered-launch-drop");
             self.mark_uncertain();
             tracing::warn!(handle = %self.handle_id, "bash launch was not registered; descendant cleanup remains unverified");
         }
@@ -681,7 +682,9 @@ impl ResourceScopeKeyHandles {
     /// current live-handle summary so the agent can decide what to kill or
     /// wait on) when the cap is reached.
     pub async fn check_cap(&self, cap: usize) -> Result<(), BashHandleError> {
-        if self.live_count().await >= cap {
+        let live = self.live_count().await;
+        patina_dst::sometimes!(live >= cap, "tools-bash-registry-cap-reached");
+        if live >= cap {
             Err(BashHandleError::HandleCapReached {
                 cap,
                 live_handles: self.live_summary().await,
@@ -935,25 +938,35 @@ impl BashHandleRegistry {
             || handles.controller_retirement.is_some()
             || handles.admission.unverified_launch.load(Ordering::Acquire)
         {
+            patina_dst::sometimes!(true, "tools-bash-registry-spawn-fenced");
             return Err(BashHandleError::SpawnFenced);
         }
-        if handles.live_count().await
-            + handles
-                .admission
-                .capacity_reservations
-                .load(Ordering::Acquire)
-            >= self.live_handle_cap
-        {
+        let live = handles.live_count().await;
+        let reserved = handles
+            .admission
+            .capacity_reservations
+            .load(Ordering::Acquire);
+        if live + reserved >= self.live_handle_cap {
+            patina_dst::sometimes!(true, "tools-bash-registry-reserve-cap-reached");
             return Err(BashHandleError::HandleCapReached {
                 cap: self.live_handle_cap,
                 live_handles: handles.live_summary().await,
             });
         }
         handles.admission.pending.fetch_add(1, Ordering::AcqRel);
-        handles
+        let new_reserved = handles
             .admission
             .capacity_reservations
-            .fetch_add(1, Ordering::AcqRel);
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        patina_dst::always!(
+            live + new_reserved <= self.live_handle_cap,
+            "tools-bash-registry-live-cap-invariant",
+            "live={} reserved={} cap={}",
+            live,
+            new_reserved,
+            self.live_handle_cap
+        );
         let controller_admission = controller_table.as_ref().map(|table| {
             table.admission.pending.fetch_add(1, Ordering::AcqRel);
             table.admission.clone()
@@ -1023,6 +1036,22 @@ impl BashHandleRegistry {
         if settle {
             reservation.settle();
         }
+        let live_after = table.live_count().await;
+        patina_dst::always!(
+            live_after <= self.live_handle_cap,
+            "tools-bash-registry-commit-live-cap",
+            "live={} cap={}",
+            live_after,
+            self.live_handle_cap
+        );
+        patina_dst::always!(
+            by_id.contains_key(&inserted.handle_id) && table.get(&inserted.handle_id).is_some(),
+            "tools-bash-registry-index-consistent"
+        );
+        patina_dst::emit(
+            "tools-bash-handle-committed",
+            &[("live_count", patina_dst::Value::from(live_after))],
+        );
         Ok(inserted)
     }
 
@@ -1432,6 +1461,7 @@ impl BashHandleRegistry {
 
     pub async fn begin_retirement(&self, work_scope: &ResourceScopeKey) -> BashRetirementPermit {
         let Some(fence) = self.begin_teardown(work_scope).await else {
+            patina_dst::unreachable!("tools-bash-registry-begin-teardown-none");
             unreachable!("begin_teardown always installs or reuses a fenced owner table")
         };
         let removed_handles = {
@@ -1521,6 +1551,7 @@ impl BashHandleRegistry {
     /// admission, so a failed persistence attempt does not silently strand a
     /// still-live process group outside the registry.
     pub async fn cancel_retirement(&self, permit: BashRetirementPermit) {
+        patina_dst::sometimes!(true, "tools-bash-registry-cancel-retirement");
         let BashRetirementPermit {
             work_scope,
             generation,

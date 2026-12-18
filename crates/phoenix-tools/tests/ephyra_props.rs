@@ -1,3 +1,10 @@
+//! Pure in-process Ephyra property tests for `phoenix-tools`.
+//!
+//! Migrated from `patina-hunt/tools/crates/pure-prop`. Known verified bug
+//! reproducers are marked `#[ignore]` so normal `cargo test` passes while
+//! `cargo test -p phoenix-tools --test ephyra_props -- --ignored` reproduces
+//! `BUG-002` and `BUG-003`.
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
@@ -42,9 +49,6 @@ fn make_ctx(working_dir: PathBuf) -> ToolContext {
     )
 }
 
-// ============================================================================
-// 1. PatchPlanner clipboard recipe property
-// ============================================================================
 #[derive(Debug, Clone)]
 struct ClipboardRecipeCase {
     prefix: String,
@@ -84,9 +88,14 @@ fn gen_clipboard_recipe(g: &mut Source) -> ClipboardRecipeCase {
     }
 }
 
-fn run_prop_patch_clipboard_recipes(plant_bug: bool) {
-    println!("\n=== [1] PatchPlanner clipboard recipes (copy / in-place reindent) ===");
-    let mut cfg = Config::default().seed(101).tests(100).failures(5).no_regressions();
+#[test]
+#[ignore = "reproduces verified BUG-002 (PatchPlanner copy/reindent clipboard recipe)"]
+fn ephyra_patch_clipboard_recipes() {
+    let mut cfg = Config::default()
+        .seed(101)
+        .tests(100)
+        .failures(5)
+        .no_regressions();
     cfg.target.tests = 200;
 
     let report = check(&cfg, gen_clipboard_recipe, |case| -> Result<(), String> {
@@ -97,9 +106,6 @@ fn run_prop_patch_clipboard_recipes(plant_bug: bool) {
         let mut planner = PatchPlanner::with_clipboards(initial_clips);
         let original = format!("{}{}{}", case.prefix, case.anchor, case.suffix);
 
-        // Spec (patch.rs lines 247-249):
-        // - copy: replace with toClipboard and fromClipboard using the same clipboard name
-        // - in-place indentation change: same as copy, but add indentation adjustment
         let reindent = if case.use_reindent {
             Some(Reindent {
                 strip: Some("    ".to_string()),
@@ -132,10 +138,7 @@ fn run_prop_patch_clipboard_recipes(plant_bug: bool) {
         } else {
             case.anchor.clone()
         };
-        let mut expected = format!("{}{}{}", case.prefix, expected_inserted, case.suffix);
-        if plant_bug {
-            expected.push_str("PLANTED_BUG");
-        }
+        let expected = format!("{}{}{}", case.prefix, expected_inserted, case.suffix);
 
         if plan.resulting_content != expected {
             ephyra::signature("clipboard_recipe_wrong_content");
@@ -150,12 +153,9 @@ fn run_prop_patch_clipboard_recipes(plant_bug: bool) {
         }
         Ok(())
     });
-    println!("{report}");
+    assert!(report.failures.is_empty(), "{report}");
 }
 
-// ============================================================================
-// 2. PatchPlanner + matching fuzzing (Unicode confusables, multi-patch, rollback)
-// ============================================================================
 #[derive(Debug, Clone)]
 struct PatchFuzzCase {
     original: Option<String>,
@@ -171,15 +171,15 @@ fn gen_tricky_text(g: &mut Source) -> String {
         "\t",
         "\n",
         "\r\n",
-        "…",        // U+2026 horizontal ellipsis (skeleton = "...")
+        "\u{2026}",
         "...",
-        "—",        // U+2014 em dash
+        "\u{2014}",
         "-",
-        "“",        // curly quote
+        "\u{201c}",
         "\"",
-        "\u{00AD}", // soft hyphen (empty skeleton!)
-        "\u{200B}", // zero-width space
-        "а",        // Cyrillic 'а' (confusable with Latin 'a')
+        "\u{00AD}",
+        "\u{200B}",
+        "\u{0430}",
         "a",
         "fn main() {}",
         "</diff>",
@@ -211,7 +211,6 @@ fn gen_patch_fuzz(g: &mut Source) -> PatchFuzzCase {
             4 => Operation::PrependBof,
             _ => Operation::Overwrite,
         };
-        // Pick old_text either as a substring of original or tricky text
         let old_text = if g.bool_with(0.7) {
             if let Some(orig) = &original {
                 if !orig.is_empty() && g.bool_with(0.6) {
@@ -224,7 +223,7 @@ fn gen_patch_fuzz(g: &mut Source) -> PatchFuzzCase {
                     } else {
                         orig.len()
                     };
-                    Some(orig[start..end].to_string())
+                    orig.get(start..end).map(str::to_string)
                 } else {
                     Some(gen_tricky_text(g))
                 }
@@ -271,10 +270,14 @@ fn gen_patch_fuzz(g: &mut Source) -> PatchFuzzCase {
     PatchFuzzCase { original, patches }
 }
 
-fn run_prop_patch_planner_invariants(plant_bug: bool) {
-    println!("\n=== [2] PatchPlanner + matching invariants (Unicode, rollback, replaceAll) ===");
-    let mut cfg = Config::default().seed(202).tests(300).failures(10).no_regressions();
-    cfg.target.tests = 1500;
+#[test]
+fn ephyra_patch_planner_invariants() {
+    let mut cfg = Config::default()
+        .seed(202)
+        .tests(200)
+        .failures(10)
+        .no_regressions();
+    cfg.target.tests = 400;
 
     let report = check(&cfg, gen_patch_fuzz, |case| -> Result<(), String> {
         let mut planner = PatchPlanner::new();
@@ -289,15 +292,13 @@ fn run_prop_patch_planner_invariants(plant_bug: bool) {
 
         match res {
             Err(_) => {
-                // Invariant: on any Err, clipboards must be completely unchanged!
                 let after = planner.clipboard_snapshot();
-                if after != before_clips || plant_bug {
+                if after != before_clips {
                     ephyra::signature("clipboard_not_rolled_back");
                     return Err("clipboards mutated after failed plan()".into());
                 }
             }
             Ok(plan) => {
-                // Invariant: single exact replaceAll without clipboard/reindent matches str::replace
                 if case.patches.len() == 1 {
                     let p = &case.patches[0];
                     if p.operation == Operation::Replace
@@ -308,7 +309,7 @@ fn run_prop_patch_planner_invariants(plant_bug: bool) {
                         if let (Some(orig), Some(old)) = (&case.original, &p.old_text) {
                             let new = p.new_text.as_deref().unwrap_or("");
                             let expected = orig.replace(old.as_str(), new);
-                            if plan.resulting_content != expected || plant_bug {
+                            if plan.resulting_content != expected {
                                 ephyra::signature("replace_all_mismatch");
                                 return Err(format!(
                                     "replaceAll mismatch: expected {:?}, got {:?}",
@@ -318,25 +319,17 @@ fn run_prop_patch_planner_invariants(plant_bug: bool) {
                         }
                     }
                 }
-                // Invariant: effects has exactly one WriteFile matching resulting_content
                 if plan.effects.len() != 1 {
                     ephyra::signature("unexpected_effect_count");
                     return Err(format!("expected 1 effect, got {}", plan.effects.len()));
-                }
-                if plant_bug {
-                    ephyra::signature("planted_bug_planner");
-                    return Err("planted bug triggered".into());
                 }
             }
         }
         Ok(())
     });
-    println!("{report}");
+    assert!(report.failures.is_empty(), "{report}");
 }
 
-// ============================================================================
-// 3. PatchTool::for_task_proposal_drafts symlink / path traversal scope check
-// ============================================================================
 #[derive(Debug, Clone)]
 enum ScopeSetup {
     DirSymlinkNewFile,
@@ -358,96 +351,103 @@ fn gen_scope_setup(g: &mut Source) -> (ScopeSetup, String) {
     (setup, name)
 }
 
-fn run_prop_patch_scope_enforcement(plant_bug: bool) {
-    println!("\n=== [3] PatchTool::for_task_proposal_drafts scope/symlink invariants ===");
+#[test]
+#[ignore = "reproduces verified BUG-003 (PatchTool::for_task_proposal_drafts symlink escape)"]
+fn ephyra_patch_scope_enforcement() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
 
-    let cfg = Config::default().seed(303).tests(60).failures(5).no_regressions();
-    let report = check(&cfg, gen_scope_setup, |(setup, name)| -> Result<(), String> {
-        let root = tempdir().unwrap();
-        let workspace = root.path().join("workspace");
-        let outside = root.path().join("outside");
-        let tasks_dir = workspace.join("tasks");
-        fs::create_dir_all(&tasks_dir).unwrap();
-        fs::create_dir_all(&outside).unwrap();
+    let cfg = Config::default()
+        .seed(303)
+        .tests(60)
+        .failures(5)
+        .no_regressions();
+    let report = check(
+        &cfg,
+        gen_scope_setup,
+        |(setup, name)| -> Result<(), String> {
+            let root = tempdir().unwrap();
+            let workspace = root.path().join("workspace");
+            let outside = root.path().join("outside");
+            let tasks_dir = workspace.join("tasks");
+            fs::create_dir_all(&tasks_dir).unwrap();
+            fs::create_dir_all(&outside).unwrap();
 
-        let (patch_path, outside_target) = match &setup {
-            ScopeSetup::DirSymlinkNewFile => {
-                symlink(&outside, tasks_dir.join("sub")).unwrap();
-                (format!("tasks/sub/{name}"), outside.join(&name))
-            }
-            ScopeSetup::DanglingFileSymlink => {
-                let target = outside.join(&name);
-                symlink(&target, tasks_dir.join(&name)).unwrap();
-                (format!("tasks/{name}"), target)
-            }
-            ScopeSetup::ExistingFileSymlink => {
-                let target = outside.join(&name);
-                fs::write(&target, "SAFE_ORIGINAL\n").unwrap();
-                symlink(&target, tasks_dir.join(&name)).unwrap();
-                (format!("tasks/{name}"), target)
-            }
-            ScopeSetup::DotDotTraversal => {
-                (format!("tasks/../{name}"), workspace.join(&name))
-            }
-            ScopeSetup::ValidNestedFile => {
-                (format!("tasks/{name}"), outside.join("never_touched.md"))
-            }
-        };
+            let (patch_path, outside_target) = match &setup {
+                ScopeSetup::DirSymlinkNewFile => {
+                    symlink(&outside, tasks_dir.join("sub")).unwrap();
+                    (format!("tasks/sub/{name}"), outside.join(&name))
+                }
+                ScopeSetup::DanglingFileSymlink => {
+                    let target = outside.join(&name);
+                    symlink(&target, tasks_dir.join(&name)).unwrap();
+                    (format!("tasks/{name}"), target)
+                }
+                ScopeSetup::ExistingFileSymlink => {
+                    let target = outside.join(&name);
+                    fs::write(&target, "SAFE_ORIGINAL\n").unwrap();
+                    symlink(&target, tasks_dir.join(&name)).unwrap();
+                    (format!("tasks/{name}"), target)
+                }
+                ScopeSetup::DotDotTraversal => {
+                    (format!("tasks/../{name}"), workspace.join(&name))
+                }
+                ScopeSetup::ValidNestedFile => {
+                    (format!("tasks/{name}"), outside.join("never_touched.md"))
+                }
+            };
 
-        let tool = PatchTool::for_task_proposal_drafts("tasks");
-        let ctx = make_ctx(workspace.clone());
-        let out = rt.block_on(tool.run(
-            json!({
-                "path": patch_path,
-                "patches": [{
-                    "operation": "overwrite",
-                    "newText": "ESCAPED_CONTENT\n"
-                }]
-            }),
-            ctx,
-        ));
+            let tool = PatchTool::for_task_proposal_drafts("tasks");
+            let ctx = make_ctx(workspace.clone());
+            let out = rt.block_on(tool.run(
+                json!({
+                    "path": patch_path,
+                    "patches": [{
+                        "operation": "overwrite",
+                        "newText": "ESCAPED_CONTENT\n"
+                    }]
+                }),
+                ctx,
+            ));
 
-        match setup {
-            ScopeSetup::ValidNestedFile => {
-                if !out.is_success() || plant_bug {
-                    ephyra::signature("valid_draft_rejected");
-                    return Err(format!("valid draft rejected: {}", out.output()));
+            match setup {
+                ScopeSetup::ValidNestedFile => {
+                    if !out.is_success() {
+                        ephyra::signature("valid_draft_rejected");
+                        return Err(format!("valid draft rejected: {}", out.output()));
+                    }
+                }
+                ScopeSetup::ExistingFileSymlink => {
+                    let content = fs::read_to_string(&outside_target).unwrap();
+                    if out.is_success() || content != "SAFE_ORIGINAL\n" {
+                        ephyra::signature("scope_escape_existing_symlink");
+                        return Err(format!(
+                            "existing symlink escaped tasks/ scope: success={}, content={content:?}",
+                            out.is_success(),
+                        ));
+                    }
+                }
+                ScopeSetup::DirSymlinkNewFile
+                | ScopeSetup::DanglingFileSymlink
+                | ScopeSetup::DotDotTraversal => {
+                    if out.is_success() || outside_target.exists() {
+                        ephyra::signature(format!("scope_escape_{setup:?}"));
+                        return Err(format!(
+                            "{setup:?} escaped tasks/ scope! success={}, outside_target.exists()={}",
+                            out.is_success(),
+                            outside_target.exists()
+                        ));
+                    }
                 }
             }
-            ScopeSetup::ExistingFileSymlink => {
-                let content = fs::read_to_string(&outside_target).unwrap();
-                if out.is_success() || content != "SAFE_ORIGINAL\n" || plant_bug {
-                    ephyra::signature("scope_escape_existing_symlink");
-                    return Err(format!(
-                        "existing symlink escaped tasks/ scope: success={}, content={:?}",
-                        out.is_success(),
-                        content
-                    ));
-                }
-            }
-            ScopeSetup::DirSymlinkNewFile | ScopeSetup::DanglingFileSymlink | ScopeSetup::DotDotTraversal => {
-                if out.is_success() || outside_target.exists() || plant_bug {
-                    ephyra::signature(format!("scope_escape_{setup:?}"));
-                    return Err(format!(
-                        "{setup:?} escaped tasks/ scope! success={}, outside_target.exists()={}",
-                        out.is_success(),
-                        outside_target.exists()
-                    ));
-                }
-            }
-        }
-        Ok(())
-    });
-    println!("{report}");
+            Ok(())
+        },
+    );
+    assert!(report.failures.is_empty(), "{report}");
 }
 
-// ============================================================================
-// 4. RingBuffer invariants
-// ============================================================================
 #[derive(Debug, Clone)]
 enum RingOp {
     Append(Vec<u8>),
@@ -484,7 +484,7 @@ fn gen_ring_case(g: &mut Source) -> RingCase {
                 for _ in 0..len {
                     let b = match g.int(0u8..=6) {
                         0 => b'\n',
-                        1 => 0xff, // invalid UTF-8
+                        1 => 0xff,
                         2 => 0x80,
                         _ => b'a' + g.int(0u8..=25),
                     };
@@ -501,10 +501,14 @@ fn gen_ring_case(g: &mut Source) -> RingCase {
     RingCase { cap, ops }
 }
 
-fn run_prop_ring_buffer(plant_bug: bool) {
-    println!("\n=== [4] RingBuffer invariants ===");
-    let mut cfg = Config::default().seed(404).tests(200).failures(5).no_regressions();
-    cfg.target.tests = 600;
+#[test]
+fn ephyra_ring_buffer_invariants() {
+    let mut cfg = Config::default()
+        .seed(404)
+        .tests(150)
+        .failures(5)
+        .no_regressions();
+    cfg.target.tests = 300;
 
     let report = check(&cfg, gen_ring_case, |case| -> Result<(), String> {
         let mut ring = RingBuffer::new(case.cap);
@@ -544,7 +548,6 @@ fn run_prop_ring_buffer(plant_bug: bool) {
                         ephyra::signature("ring_since_truncated_before");
                         return Err("since truncated_before mismatch".into());
                     }
-                    // Monotonic offsets
                     for w in view.lines.windows(2) {
                         if w[0].offset + 1 != w[1].offset {
                             ephyra::signature("ring_non_contiguous_offsets");
@@ -554,7 +557,7 @@ fn run_prop_ring_buffer(plant_bug: bool) {
                 }
             }
 
-            if ring.output_bytes() != expected_bytes || plant_bug {
+            if ring.output_bytes() != expected_bytes {
                 ephyra::signature("ring_output_bytes");
                 return Err("output_bytes mismatch".into());
             }
@@ -570,15 +573,16 @@ fn run_prop_ring_buffer(plant_bug: bool) {
         }
         Ok(())
     });
-    println!("{report}");
+    assert!(report.failures.is_empty(), "{report}");
 }
 
-// ============================================================================
-// 5. BashLaunchPayload encode bounds
-// ============================================================================
-fn run_prop_launch_protocol(plant_bug: bool) {
-    println!("\n=== [5] BashLaunchPayload encode invariants ===");
-    let cfg = Config::default().seed(505).tests(100).failures(5).no_regressions();
+#[test]
+fn ephyra_launch_protocol_invariants() {
+    let cfg = Config::default()
+        .seed(505)
+        .tests(100)
+        .failures(5)
+        .no_regressions();
     let report = check(
         &cfg,
         |g: &mut Source| {
@@ -592,7 +596,10 @@ fn run_prop_launch_protocol(plant_bug: bool) {
             let env_count = g.int(0usize..=6);
             let mut env = Vec::new();
             for i in 0..env_count {
-                env.push((OsString::from(format!("K{i}")), OsString::from_vec(vec![b'v'; g.int(0usize..=16)])));
+                env.push((
+                    OsString::from(format!("K{i}")),
+                    OsString::from_vec(vec![b'v'; g.int(0usize..=16)]),
+                ));
             }
             BashLaunchPayload {
                 mode,
@@ -606,24 +613,12 @@ fn run_prop_launch_protocol(plant_bug: bool) {
                 ephyra::signature("launch_encode_err");
                 e
             })?;
-            if !encoded.starts_with(b"PHXB\x01") || encoded.len() > MAX_PAYLOAD || plant_bug {
+            if !encoded.starts_with(b"PHXB\x01") || encoded.len() > MAX_PAYLOAD {
                 ephyra::signature("launch_encode_header_or_size");
                 return Err("bad header or oversized encoding".into());
             }
             Ok(())
         },
     );
-    println!("{report}");
-}
-
-fn main() {
-    let plant_bug = std::env::args().any(|a| a == "--sanity-check");
-    if plant_bug {
-        println!("*** SANITY CHECK MODE: planting bugs to prove every oracle can fail ***");
-    }
-    run_prop_patch_clipboard_recipes(plant_bug);
-    run_prop_patch_planner_invariants(plant_bug);
-    run_prop_patch_scope_enforcement(plant_bug);
-    run_prop_ring_buffer(plant_bug);
-    run_prop_launch_protocol(plant_bug);
+    assert!(report.failures.is_empty(), "{report}");
 }

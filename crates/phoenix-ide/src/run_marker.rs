@@ -110,6 +110,7 @@ pub(crate) fn begin(data_dir: &Path, fatal_log: Option<&Path>, started_at: DateT
     // Reported first: what the previous run left must not depend on a write.
     match take_previous(&mut file, data_dir, fatal_log, &marker) {
         Ok(Some(previous)) => {
+            patina_dst::sometimes!(true, "runtime-run-marker-unfinished-previous");
             report(&previous);
             let _ = PREVIOUS.set(previous);
         }
@@ -128,6 +129,10 @@ pub(crate) fn begin(data_dir: &Path, fatal_log: Option<&Path>, started_at: DateT
         std::mem::forget(file);
         return;
     }
+    patina_dst::always!(
+        DESCRIPTOR.load(Ordering::SeqCst) >= 0 && owned(),
+        "runtime-run-marker-begin-owns-descriptor"
+    );
     *lock() = Some(file);
 }
 
@@ -148,6 +153,10 @@ pub(crate) fn touch() {
 /// signal whose handler was not ours to replace.
 pub(crate) fn stop_requested() {
     mark_stopping(DESCRIPTOR.load(Ordering::SeqCst));
+    patina_dst::always!(
+        matches!(STATE.load(Ordering::SeqCst), STOPPING | FAILED),
+        "runtime-run-marker-stop-never-reverts-to-running"
+    );
 }
 
 fn mark_stopping(descriptor: libc::c_int) {
@@ -188,6 +197,11 @@ fn mark(descriptor: libc::c_int, state: u8) {
 pub(crate) fn finish() {
     let Some(file) = lock().take() else { return };
     DESCRIPTOR.store(-1, Ordering::SeqCst);
+    patina_dst::always!(
+        DESCRIPTOR.load(Ordering::SeqCst) == -1,
+        "runtime-run-marker-finish-clears-descriptor"
+    );
+    patina_dst::sometimes!(true, "runtime-run-marker-clean-finish");
     if let Err(error) = file.set_len(0).and_then(|()| file.sync_all()) {
         tracing::warn!(kind = ?error.kind(), "run marker not cleared; the next start will report an unfinished end");
     }
@@ -238,6 +252,10 @@ fn take_previous(
     } else {
         UnfinishedRunEnd::Unclean
     };
+    patina_dst::always!(
+        *state != STOPPING || end == UnfinishedRunEnd::RequestedStopUnfinished,
+        "runtime-run-marker-stopping-byte-classified"
+    );
     Ok(Some(unfinished(
         end,
         text,

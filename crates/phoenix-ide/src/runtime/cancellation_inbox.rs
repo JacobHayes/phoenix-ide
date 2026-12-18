@@ -91,6 +91,10 @@ pub(crate) fn channel(
     mpsc::Receiver<CancellationInput>,
 ) {
     let (cancellation, receiver) = mpsc::channel(1);
+    patina_dst::always!(
+        cancellation.capacity() == 1,
+        "runtime-cancel-inbox-bounded-one"
+    );
     (
         ConversationEventSender(EventDestination::Runtime {
             ordinary: events,
@@ -111,20 +115,36 @@ impl ConversationEventSender {
                 ordinary,
                 cancellation,
             } => match event {
-                Event::UserCancel { reason, cause } => cancellation
-                    .try_send(CancellationInput::Addressed(UserCancellation {
-                        reason,
-                        cause,
-                    }))
-                    .map_err(|error| match error {
-                        mpsc::error::TrySendError::Full(CancellationInput::Addressed(input)) => {
-                            mpsc::error::TrySendError::Full(input.into_event())
-                        }
-                        mpsc::error::TrySendError::Closed(CancellationInput::Addressed(input)) => {
-                            mpsc::error::TrySendError::Closed(input.into_event())
-                        }
-                        _ => unreachable!("try_send returns the same owned input"),
-                    }),
+                Event::UserCancel { reason, cause } => {
+                    let cancel_result = cancellation
+                        .try_send(CancellationInput::Addressed(UserCancellation {
+                            reason,
+                            cause,
+                        }))
+                        .map_err(|error| match error {
+                            mpsc::error::TrySendError::Full(CancellationInput::Addressed(
+                                input,
+                            )) => {
+                                patina_dst::sometimes!(true, "runtime-cancel-inbox-full");
+                                mpsc::error::TrySendError::Full(input.into_event())
+                            }
+                            mpsc::error::TrySendError::Closed(CancellationInput::Addressed(
+                                input,
+                            )) => {
+                                patina_dst::sometimes!(true, "runtime-cancel-inbox-closed");
+                                mpsc::error::TrySendError::Closed(input.into_event())
+                            }
+                            _ => {
+                                patina_dst::unreachable!("runtime-cancel-inbox-try-send-mismatch");
+                                unreachable!("try_send returns the same owned input")
+                            }
+                        });
+                    patina_dst::sometimes!(
+                        cancel_result.is_ok(),
+                        "runtime-cancel-inbox-try-send-accepted"
+                    );
+                    cancel_result
+                }
                 event => ordinary.try_send(event),
             },
             #[cfg(test)]
@@ -139,18 +159,22 @@ impl ConversationEventSender {
                 ordinary,
                 cancellation,
             } => match event {
-                Event::UserCancel { reason, cause } => cancellation
-                    .send(CancellationInput::Addressed(UserCancellation {
-                        reason,
-                        cause,
-                    }))
-                    .await
-                    .map_err(|mpsc::error::SendError(input)| {
-                        let CancellationInput::Addressed(cancellation) = input else {
-                            unreachable!("send returns the same owned input")
-                        };
-                        mpsc::error::SendError(cancellation.into_event())
-                    }),
+                Event::UserCancel { reason, cause } => {
+                    patina_dst::delay!("runtime-cancel-inbox-send-handoff");
+                    cancellation
+                        .send(CancellationInput::Addressed(UserCancellation {
+                            reason,
+                            cause,
+                        }))
+                        .await
+                        .map_err(|mpsc::error::SendError(input)| {
+                            let CancellationInput::Addressed(cancellation) = input else {
+                                patina_dst::unreachable!("runtime-cancel-inbox-send-mismatch");
+                                unreachable!("send returns the same owned input")
+                            };
+                            mpsc::error::SendError(cancellation.into_event())
+                        })
+                }
                 event => ordinary.send(event).await,
             },
             #[cfg(test)]
@@ -201,6 +225,7 @@ impl AcknowledgedEventSender {
                         .send(AcknowledgedRuntimeRequest::Event(request))
                         .await;
                 };
+                patina_dst::delay!("runtime-cancel-inbox-ack-send-handoff");
                 cancellation
                     .send(CancellationInput::Acknowledged {
                         cancellation: UserCancellation { reason, cause },
@@ -215,6 +240,7 @@ impl AcknowledgedEventSender {
                             retirement,
                         } = input
                         else {
+                            patina_dst::unreachable!("runtime-cancel-inbox-ack-mismatch");
                             unreachable!("send returns the same owned request")
                         };
                         mpsc::error::SendError(AcknowledgedRuntimeRequest::from(

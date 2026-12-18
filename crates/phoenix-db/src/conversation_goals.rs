@@ -515,7 +515,9 @@ async fn apply_goal_tx(
     at: GoalTimestampUs,
     policies: execution::GoalWritePolicies,
 ) -> Result<GoalHistoryEntry> {
-    if let Some(previous) = retry_tx(tx, mutation).await? {
+    let previous = retry_tx(tx, mutation).await?;
+    patina_dst::sometimes!(previous.is_some(), "db-goal-apply-idempotent-replay");
+    if let Some(previous) = previous {
         return Ok(previous);
     }
     if action_is_claimed_tx(tx, mutation).await? {
@@ -549,6 +551,13 @@ async fn apply_goal_tx(
     }
     let current = current_tx(tx, &mutation.owner).await?;
     let next = mutation.advance(current.as_ref())?;
+    patina_dst::always!(
+        current.as_ref().map_or(next.version().get() == 1, |prev| {
+            next.version().get() == prev.version().get() + 1
+        }),
+        "db-goal-version-monotonic"
+    );
+    patina_dst::always!(next.owner() == &mutation.owner, "db-goal-owner-preserved");
     if matches!(&mutation.change, GoalChange::Create { .. }) {
         require_auto_continue_tx(tx, &mutation.owner).await?;
     }
@@ -598,6 +607,9 @@ async fn apply_goal_tx(
         next.version(),
     )
     .await?;
+    if patina_dst::buggify!("db-goal-apply-pre-insert-yield") {
+        tokio::task::yield_now().await;
+    }
     let (state, reason) = state_columns(next.state());
     sqlx::query("INSERT INTO conversation_goal_history (owner_id,version,goal_id,state,reason,action_id,change_kind,report_turn_id,requested_actor_id,applied_actor_id,recorded_at_us) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
         .bind(next.owner().as_str()).bind(next.version().get()).bind(next.goal_id().as_str())

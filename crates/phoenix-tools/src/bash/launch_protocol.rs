@@ -75,6 +75,24 @@ impl BashLaunchPayload {
             put_field(&mut out, key.as_os_str().as_bytes())?;
             put_field(&mut out, value.as_os_str().as_bytes())?;
         }
+        patina_dst::always!(
+            out.len() <= MAX_PAYLOAD,
+            "tools-bash-launch-encode-max-payload",
+            "len={} max={}",
+            out.len(),
+            MAX_PAYLOAD
+        );
+        patina_dst::always!(
+            out.len() <= encoded_len,
+            "tools-bash-launch-encode-len-bound",
+            "out={} predicted={}",
+            out.len(),
+            encoded_len
+        );
+        patina_dst::always!(
+            out.get(..4) == Some(MAGIC) && out.get(4) == Some(&VERSION),
+            "tools-bash-launch-encode-header"
+        );
         Ok(out)
     }
 }
@@ -92,6 +110,13 @@ fn put_field(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(unix)]
 fn decode(bytes: &[u8]) -> Result<BashLaunchPayload, String> {
+    let result = decode_inner(bytes);
+    patina_dst::sometimes!(result.is_err(), "tools-bash-launch-decode-rejected");
+    result
+}
+
+#[cfg(unix)]
+fn decode_inner(bytes: &[u8]) -> Result<BashLaunchPayload, String> {
     use std::os::unix::ffi::OsStringExt;
     if bytes.len() > MAX_PAYLOAD || bytes.get(..4) != Some(MAGIC) || bytes.get(4) != Some(&VERSION)
     {
@@ -128,6 +153,22 @@ fn decode(bytes: &[u8]) -> Result<BashLaunchPayload, String> {
     {
         return Err("trailing or invalid bytes in bash launch payload".into());
     }
+    patina_dst::always!(
+        cursor == bytes.len(),
+        "tools-bash-launch-decode-exact-consume"
+    );
+    patina_dst::always!(
+        environment.len() <= MAX_ENV,
+        "tools-bash-launch-decode-env-bound"
+    );
+    patina_dst::always!(
+        !command.as_bytes().contains(&0) && !working_dir.as_os_str().as_bytes().contains(&0),
+        "tools-bash-launch-decode-no-nul"
+    );
+    patina_dst::sometimes!(
+        mode == BashLaunchMode::ExploreReadOnly,
+        "tools-bash-launch-decode-explore"
+    );
     Ok(BashLaunchPayload {
         mode,
         command,

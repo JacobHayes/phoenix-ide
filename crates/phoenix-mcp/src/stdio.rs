@@ -141,6 +141,7 @@ impl McpTransport for StdioTransport {
         sink: &dyn ServerMessageSink,
     ) -> Result<Value, TransportError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        patina_dst::always!(id > 0, "mcp-stdio-request-id-nonzero");
 
         let request = serde_json::json!({
             "jsonrpc": "2.0",
@@ -173,6 +174,7 @@ impl McpTransport for StdioTransport {
         let mut stdout = self.stdout.lock().await;
 
         if self.invalidated.load(Ordering::Acquire) {
+            patina_dst::sometimes!(true, "mcp-stdio-invalidated");
             return Err(TransportError::Disconnected(format!(
                 "transport invalidated while waiting to send '{method}'"
             )));
@@ -198,9 +200,12 @@ impl McpTransport for StdioTransport {
                 TransportError::Timeout(format!("timed out writing request for '{method}'"))
             })??;
 
+        patina_dst::delay!("mcp-stdio-midflight-cancel", Duration::from_millis(10));
+
         // Read response -- loop to forward server-initiated messages to the sink.
         let read_fut = async {
             loop {
+                patina_dst::delay!("mcp-stdio-read-boundary", Duration::from_millis(10));
                 let mut line = String::new();
                 let bytes_read = stdout.read_line(&mut line).await.map_err(|e| {
                     // An io error on read is not crash-like; only EOF (below)
@@ -225,12 +230,14 @@ impl McpTransport for StdioTransport {
                 // so this check must come before id correlation. Forward to
                 // the protocol layer and keep waiting for the response.
                 if parsed.get("method").is_some() {
+                    patina_dst::sometimes!(true, "mcp-stdio-server-initiated");
                     sink.on_message(parsed);
                     continue;
                 }
 
                 // Verify the response id matches our request.
                 if parsed.get("id").and_then(Value::as_u64) != Some(id) {
+                    patina_dst::sometimes!(true, "mcp-stdio-mismatched-id");
                     tracing::warn!(
                         server = %self.name,
                         expected_id = id,
@@ -239,6 +246,12 @@ impl McpTransport for StdioTransport {
                     );
                     continue;
                 }
+
+                patina_dst::always!(
+                    parsed.get("method").is_none()
+                        && parsed.get("id").and_then(Value::as_u64) == Some(id),
+                    "mcp-stdio-response-correlated"
+                );
 
                 // Check for JSON-RPC error.
                 if let Some(error) = parsed.get("error") {

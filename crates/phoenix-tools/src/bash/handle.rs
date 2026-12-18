@@ -555,6 +555,7 @@ impl Handle {
         // First check we're not racing a late terminal transition.
         let state_guard = self.state.read().await;
         if state_guard.is_terminal() {
+            patina_dst::sometimes!(true, "tools-bash-handle-kill-pending-after-terminal");
             tracing::debug!(
                 handle_id = %self.handle_id,
                 "kill timer fired after handle reached terminal state — \
@@ -562,6 +563,11 @@ impl Handle {
             );
             return false;
         }
+        patina_dst::always!(
+            state_guard.is_live(),
+            "tools-bash-handle-kill-pending-implies-live"
+        );
+        patina_dst::sometimes!(true, "tools-bash-handle-kill-pending-marked");
         // We hold the state read-lock while writing the attempt slot —
         // ensures no concurrent transition_to_terminal writer can demote
         // us in between (transition_to_terminal takes state.write()).
@@ -600,6 +606,7 @@ impl Handle {
         let mut guard = self.state.write().await;
         match guard.as_ref() {
             HandleState::Tombstoned(_) => {
+                patina_dst::sometimes!(true, "tools-bash-handle-late-transition-ignored");
                 tracing::debug!(
                     handle_id = %self.handle_id,
                     "transition_to_terminal: handle already terminal — ignoring late event"
@@ -607,6 +614,10 @@ impl Handle {
                 false
             }
             HandleState::Live(live) => {
+                patina_dst::always!(
+                    guard.is_live(),
+                    "tools-bash-handle-transition-from-live"
+                );
                 // Snapshot the ring under its mutex. We hold the outer
                 // state write-lock, so no other writer can swap the Arc;
                 // readers may hold older Arc clones but their ring
@@ -643,6 +654,14 @@ impl Handle {
                     kill_attempted_at,
                 };
                 *guard = Arc::new(HandleState::Tombstoned(tomb));
+                patina_dst::always!(
+                    guard.is_terminal(),
+                    "tools-bash-handle-transition-now-terminal"
+                );
+                patina_dst::emit(
+                    "tools-bash-handle-terminal",
+                    &[("handle_id", patina_dst::Value::from(self.handle_id.as_str()))],
+                );
                 if let Some(epoch) = self
                     .lifecycle_epoch
                     .lock()
@@ -662,6 +681,8 @@ impl Handle {
     /// `Option<ExitState>` only has terminal variants past `None` so
     /// the practical effect is no different.
     pub fn publish_exit(&self, state: ExitState) {
+        let prev_set = self.exit_signal.borrow().is_some();
+        patina_dst::sometimes!(prev_set, "tools-bash-handle-publish-exit-repeat");
         let _ = self.exit_signal.send(Some(state));
     }
 
@@ -914,6 +935,7 @@ impl ExitWatchPanicGuard {
 impl Drop for ExitWatchPanicGuard {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
+            patina_dst::sometimes!(true, "tools-bash-handle-waiter-panic-guard");
             tracing::error!(
                 handle_id = %handle.handle_id,
                 "bash waiter task dropped without disarm — publishing WaiterPanicked"

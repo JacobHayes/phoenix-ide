@@ -109,11 +109,19 @@ impl OAuthStore for DbOAuthStore {
         &self,
         record: &OAuthRegistrationRecord,
     ) -> Result<LoopbackRegistration, String> {
-        self.db
+        patina_dst::delay!("runtime-oauth-store-retain-loopback-window");
+        let reg = self
+            .db
             .retain_mcp_oauth_loopback_registration(&registration_row(record))
             .await
             .map(loopback_registration)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        patina_dst::always!(
+            reg.credentials.auth_server == record.auth_server
+                && reg.credentials.redirect_uri.is_some(),
+            "runtime-oauth-store-loopback-identity-preserved"
+        );
+        Ok(reg)
     }
 
     async fn token(&self, server_name: &str) -> Result<Option<OAuthTokenRecord>, String> {
@@ -122,7 +130,7 @@ impl OAuthStore for DbOAuthStore {
             .get_mcp_oauth_token(server_name)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(row.map(|row| OAuthTokenRecord {
+        let token = row.map(|row| OAuthTokenRecord {
             grant_id: row.grant_id,
             token: OAuthTokenWrite {
                 server_name: row.token.server_name,
@@ -138,14 +146,25 @@ impl OAuthStore for DbOAuthStore {
                 refresh_token: row.token.refresh_token,
                 expires_at: row.token.expires_at,
             },
-        }))
+        });
+        if let Some(record) = &token {
+            patina_dst::always!(
+                record.token.server_name == server_name,
+                "runtime-oauth-store-token-server-matches"
+            );
+        }
+        Ok(token)
     }
 
     async fn replace_token(&self, record: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String> {
-        self.db
+        patina_dst::delay!("runtime-oauth-store-replace-window");
+        let grant_id = self
+            .db
             .replace_mcp_oauth_token(&token_write(record))
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        patina_dst::sometimes!(true, "runtime-oauth-store-replace-token");
+        Ok(grant_id)
     }
 
     async fn refresh_token(
@@ -153,10 +172,15 @@ impl OAuthStore for DbOAuthStore {
         predecessor: McpOAuthGrantId,
         record: &OAuthTokenWrite,
     ) -> Result<bool, String> {
-        self.db
+        patina_dst::delay!("runtime-oauth-store-refresh-window");
+        let refreshed = self
+            .db
             .refresh_mcp_oauth_token(predecessor, &token_write(record))
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        patina_dst::sometimes!(refreshed, "runtime-oauth-store-refresh-succeeded");
+        patina_dst::sometimes!(!refreshed, "runtime-oauth-store-refresh-stale-grant-rejected");
+        Ok(refreshed)
     }
 
     async fn delete_token(&self, server_name: &str) -> Result<(), String> {

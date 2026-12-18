@@ -212,10 +212,11 @@ impl OAuthStore for MemoryOAuthStore {
         let Some(current) = tokens.get_mut(&token.server_name) else {
             return Ok(false);
         };
-        if current.grant_id != predecessor
-            || current.token.resource != token.resource
-            || current.token.loopback_registration_id != token.loopback_registration_id
-        {
+        let matched = current.grant_id == predecessor
+            && current.token.resource == token.resource
+            && current.token.loopback_registration_id == token.loopback_registration_id;
+        patina_dst::sometimes!(matched, "mcp-oauth-refresh-store-cas");
+        if !matched {
             return Ok(false);
         }
         current.token = token.clone();
@@ -325,9 +326,11 @@ pub fn parse_bearer_challenge(header: &str) -> HashMap<String, String> {
 /// (REQ-MCP-012) rather than a plain authorization denial.
 #[must_use]
 pub fn is_insufficient_scope_challenge(www_authenticate: &str) -> bool {
-    parse_bearer_challenge(www_authenticate)
+    let result = parse_bearer_challenge(www_authenticate)
         .get("error")
-        .is_some_and(|e| e == "insufficient_scope")
+        .is_some_and(|e| e == "insufficient_scope");
+    patina_dst::sometimes!(result, "mcp-oauth-insufficient-scope");
+    result
 }
 
 /// Select the Bearer challenge from a response's `WWW-Authenticate` values.
@@ -612,6 +615,7 @@ pub async fn fetch_protected_resource_metadata(
                     tracing::warn!(
                         "protected resource metadata missing; falling back to same-origin authorization server metadata"
                     );
+                    patina_dst::sometimes!(true, "mcp-oauth-prm-fallback");
                     return Ok(ProtectedResourceMetadata {
                         authorization_servers: vec![origin],
                         scopes_supported: Vec::new(),
@@ -767,12 +771,19 @@ pub async fn fetch_auth_server_metadata(
             ));
         }
 
+        let normalized = normalize_issuer(advertised_issuer);
+        patina_dst::always!(
+            !normalized.ends_with('/')
+                && !authorization_endpoint.is_empty()
+                && !token_endpoint.is_empty(),
+            "mcp-oauth-metadata-endpoints-valid"
+        );
         return Ok(AuthServerMetadata {
             // Normalized (no trailing slash) because the issuer is the key
             // registrations are stored and looked up under: a pre-configured
             // client seeded as `https://as.example` must be found when the
             // metadata advertises `https://as.example/`.
-            issuer: normalize_issuer(advertised_issuer),
+            issuer: normalized,
             authorization_endpoint: authorization_endpoint.to_string(),
             token_endpoint: token_endpoint.to_string(),
             registration_endpoint: doc
@@ -890,6 +901,10 @@ pub fn generate_pkce() -> PkcePair {
     let verifier = random_hex_256_bits();
     let digest = Sha256::digest(verifier.as_bytes());
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+    patina_dst::always!(
+        verifier.len() == 64 && !challenge.is_empty() && verifier != challenge,
+        "mcp-oauth-pkce-valid"
+    );
     PkcePair {
         verifier,
         challenge,
@@ -934,7 +949,12 @@ pub fn build_authorization_url(
             q.append_pair("scope", &scopes.join(" "));
         }
     }
-    Ok(url.to_string())
+    let out = url.to_string();
+    patina_dst::always!(
+        out.contains("code_challenge_method=S256"),
+        "mcp-oauth-auth-url-pkce-s256"
+    );
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1053,6 +1073,10 @@ async fn token_grant(
             form.push(("client_id", &registration.client_id));
         }
     }
+    patina_dst::delay!(
+        "mcp-oauth-token-grant-delay",
+        std::time::Duration::from_millis(15)
+    );
     let response = request
         .form(&form)
         .send()
@@ -1066,6 +1090,9 @@ async fn token_grant(
             .and_then(|value| value.to_str().ok())
             .and_then(crate::http::parse_retry_after)
             .unwrap_or_default();
+        if status.as_u16() == 429 {
+            patina_dst::sometimes!(!minimum.is_zero(), "mcp-oauth-429-retry-after");
+        }
         return Err(OAuthRequestError::Retryable {
             detail: format!("token endpoint temporarily unavailable (HTTP {status})"),
             minimum,
@@ -1161,7 +1188,11 @@ pub async fn refresh_grant(
     refresh_token: &str,
     resource: &str,
 ) -> Result<TokenResponse, OAuthRequestError> {
-    token_grant(
+    patina_dst::delay!(
+        "mcp-oauth-refresh-race",
+        std::time::Duration::from_millis(25)
+    );
+    let result = token_grant(
         client,
         token_endpoint,
         registration,
@@ -1171,7 +1202,9 @@ pub async fn refresh_grant(
             ("resource", resource),
         ],
     )
-    .await
+    .await;
+    patina_dst::sometimes!(result.is_ok(), "mcp-oauth-refresh-grant");
+    result
 }
 
 #[cfg(test)]

@@ -305,12 +305,16 @@ impl SupervisorHandle {
         };
         tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(McpOneShotError::NotDispatched("MCP tool call cancelled".into()).into()),
+            () = cancel.cancelled() => {
+                patina_dst::sometimes!(true, "mcp-supervisor-call-cancelled");
+                return Err(McpOneShotError::NotDispatched("MCP tool call cancelled".into()).into());
+            }
             () = phoenix_time::timer::sleep_until(deadline) => {
                 return Err(McpOneShotError::NotDispatched("MCP tool call timed out while enqueueing".into()).into());
             }
             result = self.mailbox.send(command) => result.map_err(|_| McpOneShotError::NotDispatched(stopped()))?,
         }
+        patina_dst::delay!("mcp-supervisor-midflight-cancel", Duration::from_millis(20));
         let completed = tokio::select! {
             biased;
             result = &mut receive => Some(result),
@@ -917,6 +921,12 @@ impl Actor {
                 let random = u64::from(uuid::Uuid::new_v4().as_bytes()[0]);
                 let jitter_ms = base_ms * random / 255 / 5;
                 let delay = Duration::from_millis((base_ms + jitter_ms).min(60_000)).max(minimum);
+                patina_dst::always!(
+                    delay >= minimum && (delay <= Duration::from_secs(60) || delay == minimum),
+                    "mcp-supervisor-retry-delay-bounded"
+                );
+                patina_dst::sometimes!(true, "mcp-supervisor-retry-scheduled");
+                patina_dst::delay!("mcp-supervisor-retry-backoff", Duration::from_millis(25));
                 self.retry_attempt = self.retry_attempt.saturating_add(1);
                 self.state = SupervisorState::Recovering;
                 self.snapshot.next_retry_at = Some(
@@ -932,6 +942,7 @@ impl Actor {
                     && matches!(self.state, SupervisorState::Recovering)
                     && self.snapshot.next_retry_at.is_some()
                     && matches!(self.snapshot.recovery_target, RecoveryTarget::Configured);
+                patina_dst::sometimes!(current, "mcp-supervisor-retry-begun");
                 if current {
                     self.snapshot.next_retry_at = None;
                     self.publish_snapshot(self.snapshot.last_error.clone(), None);
@@ -1167,6 +1178,7 @@ impl Actor {
                         .expect("queued call exists");
                     queued.cancellation_watch.abort();
                     self.active_calls.remove(&call_id);
+                    patina_dst::sometimes!(true, "mcp-supervisor-cancel-queued");
                     let _ = queued.reply.send(Ok(CallOutcome {
                         result: Err(McpRequestError::Cancelled),
                         epoch: queued.epoch,
@@ -1276,6 +1288,7 @@ impl Actor {
                 } else if matches!(self.state, SupervisorState::Recovering)
                     && self.recovery_from == Some(observed_epoch)
                 {
+                    patina_dst::sometimes!(true, "mcp-supervisor-recovery-follow");
                     let _ = reply.send(RecoveryClaim::Follow(self.snapshots.subscribe()));
                 } else if observed_epoch != self.epoch {
                     let _ = reply.send(RecoveryClaim::Stale);
@@ -1317,6 +1330,7 @@ impl Actor {
                         Ok(()) => {
                             self.state = SupervisorState::Recovering;
                             self.publish_snapshot(None, None);
+                            patina_dst::sometimes!(true, "mcp-supervisor-recovery-leader");
                             let _ = reply.send(RecoveryClaim::Leader(RecoveryPermit {
                                 epoch: self.epoch,
                                 config: self.snapshot.config.clone(),
@@ -1350,8 +1364,10 @@ impl Actor {
                         *server.oauth_bearer.write().unwrap() = Some(access_token.clone());
                     }
                 }
+                patina_dst::delay!("mcp-supervisor-oauth-finish-race", Duration::from_millis(20));
                 match self.stop_server().await {
                     Ok(()) => {
+                        patina_dst::sometimes!(true, "mcp-supervisor-oauth-recovery-finished");
                         match next {
                             OAuthRecoveryNext::Recovering => {
                                 self.state = SupervisorState::Recovering;
@@ -1410,9 +1426,14 @@ impl Actor {
                     self.oauth_plan = None;
                     self.retry_attempt = 0;
                     self.snapshot.next_retry_at = None;
+                    patina_dst::always!(
+                        self.teardown_retry.is_empty() && self.retry_attempt == 0,
+                        "mcp-supervisor-ready-no-teardown-retry"
+                    );
                     self.publish_snapshot(None, None);
                     let _ = reply.send(true);
                 } else {
+                    patina_dst::sometimes!(true, "mcp-supervisor-publish-stale");
                     let server = Arc::new(server);
                     if let Err(error) = server.terminate().await {
                         self.retain_unresolved_stale_teardown(
@@ -1526,8 +1547,13 @@ impl Actor {
                     cancellation.cancel();
                 }
                 self.active_calls.clear();
+                patina_dst::always!(
+                    self.active_calls.is_empty(),
+                    "mcp-supervisor-remove-cancels-waiters"
+                );
                 self.epoch = self.epoch.wrapping_add(1);
                 let teardown = self.stop_server().await;
+                patina_dst::sometimes!(teardown.is_ok(), "mcp-supervisor-remove");
                 self.recovery_from = None;
                 self.publish_snapshot(teardown.as_ref().err().cloned(), None);
                 let _ = reply.send(teardown);
@@ -1643,6 +1669,10 @@ impl Actor {
         self.teardown_retry = failed;
         if errors.is_empty() {
             self.state = SupervisorState::Removed;
+            patina_dst::always!(
+                self.teardown_retry.is_empty() && matches!(self.state, SupervisorState::Removed),
+                "mcp-supervisor-teardown-empty-on-ok"
+            );
             Ok(())
         } else {
             self.state = SupervisorState::Failed;
@@ -1651,6 +1681,10 @@ impl Actor {
     }
 
     fn publish_snapshot(&mut self, error: Option<String>, auth_url: Option<String>) {
+        patina_dst::always!(
+            self.epoch >= self.snapshot.epoch,
+            "mcp-supervisor-epoch-monotonic"
+        );
         if self.snapshot.epoch != self.epoch
             || !matches!(self.state, SupervisorState::Recovering)
             || auth_url.is_some()
@@ -1658,10 +1692,37 @@ impl Actor {
         {
             self.snapshot.next_retry_at = None;
         }
+        patina_dst::always!(
+            matches!(self.state, SupervisorState::Recovering)
+                || self.snapshot.next_retry_at.is_none(),
+            "mcp-supervisor-snapshot-next-retry-cleared"
+        );
         self.snapshot.epoch = self.epoch;
         self.snapshot.state = self.state.clone();
         self.snapshot.last_error = error;
         self.snapshot.pending_oauth_url = auth_url;
+        let state_label = match self.state {
+            SupervisorState::Ready(_) => "ready",
+            SupervisorState::Connecting => "connecting",
+            SupervisorState::Recovering => "recovering",
+            SupervisorState::Failed => "failed",
+            SupervisorState::Removed => "removed",
+        };
+        patina_dst::emit(
+            "mcp_supervisor_state",
+            &[
+                ("epoch", patina_dst::Value::from(self.epoch)),
+                ("state", patina_dst::Value::from(state_label)),
+                (
+                    "has_error",
+                    patina_dst::Value::from(self.snapshot.last_error.is_some()),
+                ),
+                (
+                    "has_oauth_url",
+                    patina_dst::Value::from(self.snapshot.pending_oauth_url.is_some()),
+                ),
+            ],
+        );
         self.snapshots.send_replace(self.snapshot.clone());
     }
 }

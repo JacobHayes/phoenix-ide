@@ -662,6 +662,7 @@ async fn exchange<Req: Serialize, Resp: DeserializeOwned>(
         .base_url
         .navigation_url(path)
         .map_err(FederationClientError::from)?;
+    patina_dst::delay!("runtime-federation-sub-exchange-window");
     let response = remote_query_client(resolved.federation, &peer.tls_trust)?
         .post(endpoint.as_url().clone())
         .timeout(timeout)
@@ -672,6 +673,7 @@ async fn exchange<Req: Serialize, Resp: DeserializeOwned>(
         .map_err(FederationClientError::from)?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
+        patina_dst::sometimes!(true, "runtime-federation-sub-auth-rejected");
         return Err(FederationClientError::SubscriptionAuthenticationRejected.into());
     }
     let mut bytes = Vec::new();
@@ -684,6 +686,7 @@ async fn exchange<Req: Serialize, Resp: DeserializeOwned>(
         )?;
     }
     if !status.is_success() {
+        patina_dst::sometimes!(true, "runtime-federation-sub-exchange-non-success");
         return Err(PeerExchangeError::Status(status));
     }
     Ok(serde_json::from_slice(&bytes).map_err(FederationClientError::from)?)
@@ -1016,12 +1019,15 @@ pub(crate) async fn sync_once(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "remote subscription unavailable".to_string())?;
+    patina_dst::delay!("runtime-federation-sub-sync-window");
     if remote.pending_unsubscribe {
+        patina_dst::sometimes!(true, "runtime-federation-sub-pending-unsubscribe");
         let peer = peer.ok_or_else(|| "saved peer unavailable; no local fallback".to_string())?;
         unsubscribe_remote(db, &peer, &remote).await?;
         return Ok(());
     }
     if remote.state == SubscriptionState::FailedGap {
+        patina_dst::sometimes!(true, "runtime-federation-sub-failed-gap");
         return drain_notifications(db, runtime, &remote, peer.as_ref()).await;
     }
     if remote.state != SubscriptionState::Active {
@@ -1032,6 +1038,7 @@ pub(crate) async fn sync_once(
     let remote = if remote.enrolled {
         remote
     } else {
+        patina_dst::sometimes!(true, "runtime-federation-sub-enroll-retry");
         enroll_remote_subscription(db, &peer, caller, &remote.reference, remote.subscription_id)
             .await
             .map_err(|error| error.to_string())?;

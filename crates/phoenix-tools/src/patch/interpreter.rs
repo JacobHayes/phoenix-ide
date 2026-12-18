@@ -62,7 +62,13 @@ impl VirtualFs {
         for effect in effects {
             match effect {
                 PatchEffect::WriteFile { path, content } => {
+                    let prev_exists = self.files.contains_key(path);
+                    patina_dst::sometimes!(prev_exists, "tools-patch-interp-overwrite");
                     self.files.insert(path.clone(), content.clone());
+                    patina_dst::always!(
+                        self.files.get(path).map(String::as_str) == Some(content.as_str()),
+                        "tools-patch-interp-write-visible"
+                    );
                 }
             }
         }

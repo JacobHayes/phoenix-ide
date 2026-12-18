@@ -141,6 +141,7 @@ impl ContinuationHistory {
                 .pop()
                 .ok_or("Accepted continuation handoff is not in the visible prompt")?;
             project_message_reference(&mut message, Some(message_source));
+            patina_dst::sometimes!(true, "runtime-continuation-with-protected-handoff");
             Some(ProtectedHandoff {
                 message_id: message_source.message_id.clone(),
                 message,
@@ -256,6 +257,10 @@ pub(super) fn plan_with_handoff(
     budget.messages.insert(0, handoff);
     budget.input_budget = context_window.saturating_sub(fixed_tokens);
     budget.estimated_history_tokens += handoff_tokens;
+    patina_dst::always!(
+        !budget.messages.is_empty(),
+        "runtime-continuation-handoff-preserved"
+    );
     Ok(budget)
 }
 
@@ -305,6 +310,11 @@ pub(super) fn shrink_after_input_overflow(
     if retry.messages.len() == request.messages.len() {
         return None;
     }
+    patina_dst::always!(
+        retry.messages.len() < request.messages.len(),
+        "runtime-continuation-shrink-reduces-messages"
+    );
+    patina_dst::sometimes!(true, "runtime-continuation-shrink-after-overflow");
     let retry_local = budget.estimated_history_tokens.saturating_add(fixed_input);
     Some((retry, initial_local, retry_local))
 }
@@ -315,6 +325,11 @@ pub(super) async fn dispatch(
     overload_deadline: Option<chrono::DateTime<chrono::Utc>>,
     _admitted: &crate::runtime::AdmittedOperation,
 ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+    patina_dst::delay!("runtime-continuation-dispatch-handoff");
+    patina_dst::sometimes!(
+        overload_deadline.is_some(),
+        "runtime-continuation-dispatch-with-deadline"
+    );
     let provider = client.complete(request);
     let Some(deadline) = overload_deadline else {
         return provider.await;

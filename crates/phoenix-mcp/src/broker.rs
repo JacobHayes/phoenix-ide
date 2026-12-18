@@ -288,9 +288,14 @@ impl ReadSession {
                 });
             }
             let Some(next) = reply.result.get("nextCursor") else {
+                patina_dst::always!(
+                    tools.len() <= MAX_TOOLS && bytes <= MAX_CATALOG_BYTES,
+                    "mcp-broker-catalog-bounded"
+                );
                 self.phase = Phase::Ready(names);
                 return Ok(tools);
             };
+            patina_dst::sometimes!(true, "mcp-broker-catalog-paginated");
             let next = next
                 .as_str()
                 .filter(|next| !next.is_empty())
@@ -394,6 +399,7 @@ impl ReadTransport {
     ) -> Result<(Response, u64), ReadError> {
         let id = self.next_id;
         self.next_id += 1;
+        patina_dst::always!(id > 0, "mcp-broker-request-id-nonzero");
         let response = self
             .post(&json_rpc_request(id, method, params), version)
             .await?;
@@ -469,7 +475,13 @@ fn session_id(headers: &HeaderMap) -> Result<Option<String>, ReadError> {
         return Err(ReadError::not_sent(ReadErrorKind::Transport));
     }
     id.to_str()
-        .map(|id| Some(id.to_owned()))
+        .map(|id| {
+            patina_dst::always!(
+                !id.is_empty() && id.len() <= MAX_SESSION_ID_BYTES,
+                "mcp-broker-session-id-bounded"
+            );
+            Some(id.to_owned())
+        })
         .map_err(|_| ReadError::not_sent(ReadErrorKind::Transport))
 }
 
@@ -493,12 +505,14 @@ async fn read_reply(response: Response, id: u64, limit: usize) -> Result<Reply, 
     if !is_sse && !media_type.eq_ignore_ascii_case("application/json") {
         return Err(unavailable);
     }
+    patina_dst::sometimes!(is_sse, "mcp-broker-sse-reply");
     let mut bytes = 0;
     let mut stream = response.bytes_stream();
     let mut json = Vec::new();
     let mut decoded = ReplyDecoder::default();
     let mut framer = is_sse.then(|| SseFramer::with_limits(limit, limit));
     while let Some(chunk) = stream.next().with_subscriber(NoSubscriber::default()).await {
+        patina_dst::delay!("mcp-broker-chunk-boundary", Duration::from_millis(10));
         let chunk = chunk.map_err(|_| decoded.error(ReadErrorKind::Transport))?;
         bytes += chunk.len();
         if bytes > limit {
@@ -525,6 +539,7 @@ async fn read_reply(response: Response, id: u64, limit: usize) -> Result<Reply, 
     } else {
         decoded.push(id, &json)?;
     }
+    patina_dst::always!(bytes <= limit, "mcp-broker-reply-bytes-bounded");
     decoded.finish(bytes)
 }
 

@@ -1,0 +1,36 @@
+[package]
+name = "patina-hunt"
+version = "0.1.0"
+edition = "2024"
+description = "Unified Patina + Ephyra deterministic simulation testing (DST) guests and joint driver CLI for phoenix-ide."
+
+[dependencies]
+# Patina + Ephyra DST framework
+ephyra = { workspace = true }
+ephyra-patina = { workspace = true }
+patina-dst = { workspace = true }
+
+# Target phoenix-ide workspace crates
+phoenix-core = { workspace = true }
+phoenix-db = { workspace = true, features = ["test-support"] }
+phoenix-llm = { workspace = true }
+phoenix-mcp = { workspace = true }
+phoenix-terminal = { workspace = true }
+phoenix-time = { workspace = true }
+phoenix-tools = { workspace = true }
+phoenix-workflow = { workspace = true }
+
+# Runtime / harness utilities (all shared from root workspace)
+async-trait = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+libc = { workspace = true }
+reqwest = { workspace = true, features = ["json", "stream", "cookies", "rustls"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }

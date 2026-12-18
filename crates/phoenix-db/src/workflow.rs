@@ -539,9 +539,15 @@ impl<'a> WorkflowTx<'a> {
             .bind(next_snapshot_payload)
             .bind(to_i64(committed_at.0, "committed_at")?)
             .execute(&mut *self.tx).await?.rows_affected();
+        patina_dst::always!(updated <= 1, "db-workflow-cas-single-row");
+        patina_dst::sometimes!(updated == 0, "db-workflow-cas-conflict");
         if updated == 0 {
             return Ok(false);
         }
+        patina_dst::always!(
+            expected_version.next().0 > expected_version.0,
+            "db-workflow-version-monotonic"
+        );
         sqlx::query("INSERT INTO workflow_transitions (workflow_id, transition_id, from_version, to_version, generation, event_codec_family, event_codec_version, event_payload, committed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
             .bind(to_i64(workflow_id.0, "workflow_id")?)
             .bind(to_i64(transition_id.0, "transition_id")?)
@@ -732,6 +738,10 @@ impl<'a> WorkflowTx<'a> {
             });
         };
         let effect_status = parse_effect_status(&effect.get::<String, _>("status"))?;
+        patina_dst::sometimes!(
+            effect_status == EffectStatus::Executing,
+            "db-workflow-attempt-already-executing"
+        );
         if effect_status != EffectStatus::Eligible {
             return Ok(BeginAttemptResult {
                 outcome: if effect_status == EffectStatus::Executing {
@@ -774,6 +784,7 @@ impl<'a> WorkflowTx<'a> {
         .execute(&mut *self.tx)
         .await?
         .rows_affected();
+        patina_dst::always!(claimed <= 1, "db-workflow-attempt-claim-single-row");
         if claimed == 0 {
             return Ok(BeginAttemptResult {
                 outcome: ClaimOutcome::AuthorityConflict,
@@ -846,6 +857,18 @@ impl<'a> WorkflowTx<'a> {
             attempt_id: input.attempt_id,
             process_incarnation: input.process_incarnation,
         };
+        patina_dst::always!(
+            authority.workflow_id == input.workflow_id
+                && authority.effect_id == input.effect_id
+                && authority.attempt_id == input.attempt_id,
+            "db-workflow-attempt-authority-matches-input"
+        );
+        patina_dst::always!(
+            input
+                .lease_until
+                .is_none_or(|lease| lease.is_live_at(input.now)),
+            "db-workflow-attempt-lease-live-at-start"
+        );
         let attempt = LocalAttemptRecord {
             id: input.attempt_id,
             ordinal,
@@ -887,6 +910,7 @@ impl<'a> WorkflowTx<'a> {
                     .get::<Option<i64>, _>("lease_until")
                     .is_none_or(|lease| lease > i64::try_from(input.now.0).unwrap())
         });
+        patina_dst::sometimes!(!authoritative, "db-workflow-observation-stale-authority");
         let insert_sql = if authoritative {
             "INSERT INTO workflow_authoritative_observations (workflow_id, observation_id, effect_id, attempt_id, declared_workflow_version, generation, process_incarnation, observation_codec_family, observation_codec_version, observation_payload, observed_at, recorded_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
         } else {
@@ -1018,6 +1042,10 @@ impl<'a> WorkflowTx<'a> {
             .bind(to_i64(input.authority.workflow_id.0, "workflow_id")?)
             .bind(to_i64(input.authority.effect_id.0, "effect_id")?)
             .execute(&mut *self.tx).await?.rows_affected();
+        patina_dst::always!(
+            effect_updated <= 1,
+            "db-workflow-receipt-single-effect-update"
+        );
         if effect_updated == 0 {
             return Ok(ReceiptAcceptanceResult {
                 outcome: AuthorityOutcome::StaleAuthority,
@@ -1025,6 +1053,10 @@ impl<'a> WorkflowTx<'a> {
                 delivery: None,
             });
         }
+        patina_dst::always!(
+            input.attempt_id == Some(input.authority.attempt_id),
+            "db-workflow-receipt-attempt-authority-match"
+        );
         let receipt_insert = sqlx::query("INSERT INTO workflow_receipts (workflow_id, receipt_id, effect_id, generation, declared_workflow_version, process_incarnation, attempt_id, origin, receipt_codec_family, receipt_codec_version, receipt_payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)")
             .bind(to_i64(input.authority.workflow_id.0, "workflow_id")?)
             .bind(to_i64(input.receipt_id.0, "receipt_id")?)
@@ -1331,19 +1363,20 @@ impl WorkflowRepository {
             ));
         }
         let mut tx = self.begin_tx().await?;
-        if let Some(replay) = tx.fetch_external_acceptance_binding(input).await? {
+        let existing = tx.fetch_external_acceptance_binding(input).await?;
+        patina_dst::sometimes!(existing.is_some(), "db-workflow-external-acceptance-replay");
+        if let Some(replay) = existing {
             tx.commit().await?;
-            return Ok(
-                if replay.intent_fingerprint == input.intent_fingerprint
-                    && replay.receipt.handle == input.receipt_handle
-                    && replay.disposition.handle == input.disposition_handle
-                    && replay.receipt.workflow_id == input.workflow_id
-                {
-                    ExternalAcceptanceOutcome::Replayed(replay)
-                } else {
-                    ExternalAcceptanceOutcome::Conflict
-                },
-            );
+            let exact_match = replay.intent_fingerprint == input.intent_fingerprint
+                && replay.receipt.handle == input.receipt_handle
+                && replay.disposition.handle == input.disposition_handle
+                && replay.receipt.workflow_id == input.workflow_id;
+            patina_dst::sometimes!(!exact_match, "db-workflow-external-acceptance-conflict");
+            return Ok(if exact_match {
+                ExternalAcceptanceOutcome::Replayed(replay)
+            } else {
+                ExternalAcceptanceOutcome::Conflict
+            });
         }
 
         tx.insert_workflow(input).await?;
@@ -1646,21 +1679,35 @@ impl WorkflowRepository {
     }
 
     pub async fn begin_attempt(&self, input: &BeginAttemptInput) -> DbResult<BeginAttemptResult> {
+        let mut busy_retries: u32 = 0;
+        let mut final_result = Ok(BeginAttemptResult {
+            outcome: ClaimOutcome::AuthorityConflict,
+            authority: None,
+            attempt: None,
+        });
         for _ in 0..5 {
+            if patina_dst::buggify!("db-workflow-begin-attempt-yield") {
+                tokio::task::yield_now().await;
+            }
             match self.begin_attempt_once(input).await {
                 Err(DbError::Sqlx(sqlx::Error::Database(error)))
                     if is_sqlite_busy_retryable(error.as_ref()) =>
                 {
+                    busy_retries += 1;
+                    let _ = patina_dst::delay!(
+                        "db-workflow-begin-attempt-retry-delay",
+                        std::time::Duration::from_millis(5)
+                    );
                     std::thread::yield_now();
                 }
-                result => return result,
+                result => {
+                    final_result = result;
+                    break;
+                }
             }
         }
-        Ok(BeginAttemptResult {
-            outcome: ClaimOutcome::AuthorityConflict,
-            authority: None,
-            attempt: None,
-        })
+        patina_dst::sometimes!(busy_retries > 0, "db-workflow-begin-attempt-busy-retry");
+        final_result
     }
 
     async fn begin_attempt_once(&self, input: &BeginAttemptInput) -> DbResult<BeginAttemptResult> {
@@ -1688,10 +1735,16 @@ impl WorkflowRepository {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        patina_dst::always!(updated <= 1, "db-workflow-lease-renew-single-row");
+        patina_dst::sometimes!(updated == 0, "db-workflow-lease-renew-stale");
         if updated == 0 {
             tx.rollback().await?;
             return Ok(AuthorityOutcome::StaleAuthority);
         }
+        patina_dst::always!(
+            input.new_lease_until.0 > input.now.0,
+            "db-workflow-lease-renew-extends-future"
+        );
         tx.commit().await?;
         Ok(AuthorityOutcome::Authorized)
     }
@@ -1706,6 +1759,7 @@ impl WorkflowRepository {
             .fetch_optional(&mut *tx)
             .await?;
         let Some(lease) = lease else {
+            patina_dst::sometimes!(true, "db-workflow-lease-expire-stale");
             tx.rollback().await?;
             return Ok(AuthorityOutcome::StaleAuthority);
         };
@@ -1737,6 +1791,10 @@ impl WorkflowRepository {
             .bind(to_i64(input.effect_id.0, "effect_id")?)
             .bind(next_status)
             .execute(&mut *tx).await?;
+        let _ = patina_dst::delay!(
+            "db-workflow-lease-expire-pre-commit",
+            std::time::Duration::from_millis(5)
+        );
         tx.commit().await?;
         Ok(AuthorityOutcome::Authorized)
     }
@@ -1755,21 +1813,35 @@ impl WorkflowRepository {
         &self,
         input: &AcceptReceiptInput,
     ) -> DbResult<ReceiptAcceptanceResult> {
+        let mut busy_retries: u32 = 0;
+        let mut final_result = Ok(ReceiptAcceptanceResult {
+            outcome: AuthorityOutcome::StaleAuthority,
+            receipt: None,
+            delivery: None,
+        });
         for _ in 0..5 {
+            if patina_dst::buggify!("db-workflow-accept-receipt-yield") {
+                tokio::task::yield_now().await;
+            }
             match self.accept_receipt_once(input).await {
                 Err(DbError::Sqlx(sqlx::Error::Database(error)))
                     if is_sqlite_busy_retryable(error.as_ref()) =>
                 {
+                    busy_retries += 1;
+                    let _ = patina_dst::delay!(
+                        "db-workflow-accept-receipt-retry-delay",
+                        std::time::Duration::from_millis(5)
+                    );
                     std::thread::yield_now();
                 }
-                result => return result,
+                result => {
+                    final_result = result;
+                    break;
+                }
             }
         }
-        Ok(ReceiptAcceptanceResult {
-            outcome: AuthorityOutcome::StaleAuthority,
-            receipt: None,
-            delivery: None,
-        })
+        patina_dst::sometimes!(busy_retries > 0, "db-workflow-accept-receipt-busy-retry");
+        final_result
     }
 
     async fn accept_receipt_once(

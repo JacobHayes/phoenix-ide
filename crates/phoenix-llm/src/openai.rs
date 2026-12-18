@@ -1037,10 +1037,23 @@ impl CodexWsCooldown {
             .saturating_mul(multiplier)
             .min(CODEX_WS_COOLDOWN_MAX);
         self.retry_at = Some(now + delay);
+        patina_dst::always!(
+            delay >= CODEX_WS_COOLDOWN_BASE && delay <= CODEX_WS_COOLDOWN_MAX,
+            "llm-ws-cooldown-bounded"
+        );
+        patina_dst::always!(
+            self.consecutive_failures >= 1 && self.retry_at.is_some_and(|retry_at| retry_at >= now),
+            "llm-ws-cooldown-monotonic"
+        );
+        patina_dst::sometimes!(delay == CODEX_WS_COOLDOWN_MAX, "llm-ws-cooldown-clamped");
     }
 
     fn reset(&mut self) {
         *self = Self::default();
+        patina_dst::always!(
+            self.consecutive_failures == 0 && self.retry_at.is_none(),
+            "llm-ws-cooldown-reset"
+        );
     }
 }
 
@@ -1808,6 +1821,10 @@ pub async fn complete_streaming(
     let mut stream = response.bytes_stream();
 
     'outer: while let Some(chunk) = stream.next().await {
+        patina_dst::delay!(
+            "llm-openai-responses-chunk-boundary",
+            Duration::from_millis(10)
+        );
         let chunk = chunk.map_err(|e| LlmError::network(format!("Stream error: {e}")))?;
         let events = sse
             .push(&chunk)
@@ -1827,6 +1844,7 @@ pub async fn complete_streaming(
                 return Err(e);
             }
             if acc.done {
+                patina_dst::sometimes!(true, "llm-openai-responses-stream-done");
                 break 'outer;
             }
         }
@@ -3717,6 +3735,7 @@ pub async fn complete_streaming_chat(
     let mut stream = response.bytes_stream();
 
     'outer: while let Some(chunk) = stream.next().await {
+        patina_dst::delay!("llm-openai-chat-chunk-boundary", Duration::from_millis(10));
         let chunk = chunk.map_err(|e| LlmError::network(format!("Stream error: {e}")))?;
         let events = sse
             .push(&chunk)
@@ -3731,6 +3750,7 @@ pub async fn complete_streaming_chat(
                 return Err(e);
             }
             if acc.done {
+                patina_dst::sometimes!(true, "llm-openai-chat-stream-done");
                 break 'outer;
             }
         }

@@ -48,6 +48,7 @@ pub fn install_reaper() {
 /// Attempt incarnation-bound SIGKILL for each live handle within one global
 /// deadline, then observe handle exits while time remains. This best-effort
 /// pass cannot prove descendant absence or that process groups were reaped.
+#[allow(clippy::too_many_lines)]
 pub async fn shutdown_kill_tree_until(
     deadline: phoenix_time::timer::Instant,
     registry: &BashHandleRegistry,
@@ -61,9 +62,15 @@ pub async fn shutdown_kill_tree_until(
             }
         }
         if live_handles.is_empty() {
+            patina_dst::sometimes!(true, "tools-bash-reaper-empty-shutdown");
             tracing::debug!("shutdown_kill_tree: no live bash handles");
             return;
         }
+        patina_dst::sometimes!(true, "tools-bash-reaper-live-shutdown");
+        patina_dst::emit(
+            "tools-bash-reaper-shutdown",
+            &[("live_handles", patina_dst::Value::from(live_handles.len()))],
+        );
         tracing::info!(
             count = live_handles.len(),
             "shutdown_kill_tree: attempting incarnation-bound SIGKILL for live bash handles"
@@ -71,7 +78,12 @@ pub async fn shutdown_kill_tree_until(
 
         let mut signaled_handles = Vec::new();
         for handle in live_handles {
+            let _ = patina_dst::delay!(
+                "tools-bash-reaper-signal-delay",
+                Duration::from_millis(50)
+            );
             if phoenix_time::timer::Instant::now() >= deadline {
+                patina_dst::sometimes!(true, "tools-bash-reaper-deadline-expired");
                 tracing::warn!(
                     handle_id = %handle.handle_id,
                     "shutdown_kill_tree: global deadline expired before signaling this handle"
@@ -84,7 +96,10 @@ pub async fn shutdown_kill_tree_until(
             )
             .await
             {
-                Ok(Ok(Some(_pgid))) => signaled_handles.push(handle),
+                Ok(Ok(Some(_pgid))) => {
+                    patina_dst::sometimes!(true, "tools-bash-reaper-signaled");
+                    signaled_handles.push(handle);
+                }
                 Ok(Ok(None)) => tracing::warn!(
                     handle_id = %handle.handle_id,
                     "shutdown_kill_tree: no live incarnation remained to signal"

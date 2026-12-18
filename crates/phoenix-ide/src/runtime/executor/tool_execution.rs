@@ -18,7 +18,12 @@ impl ToolExecutionSlot {
     }
 
     pub(super) fn begin_dispatch(&mut self, cancel_token: CancellationToken) -> u64 {
+        let prev = self.generation;
         self.generation = self.generation.wrapping_add(1);
+        patina_dst::always!(
+            self.generation != prev,
+            "runtime-tool-slot-generation-monotonic"
+        );
         self.cancel_token = Some(cancel_token);
         self.generation
     }
@@ -37,19 +42,30 @@ impl ToolExecutionSlot {
 
     pub(super) fn request_cancel(&mut self) {
         if let Some(token) = self.cancel_token.take() {
+            patina_dst::sometimes!(true, "runtime-tool-slot-cooperative-cancel");
             token.cancel();
         }
     }
 
     pub(super) fn abort_task_and_invalidate(&mut self) {
+        let prev = self.generation;
         self.generation = self.generation.wrapping_add(1);
+        patina_dst::always!(
+            self.generation != prev && self.is_stale(prev),
+            "runtime-tool-slot-abort-invalidates-prev"
+        );
         if let Some(task) = self.task.take() {
             task.abort();
         }
     }
 
     pub(super) fn cancel_and_abort(&mut self) {
+        let prev = self.generation;
         self.generation = self.generation.wrapping_add(1);
+        patina_dst::always!(
+            self.generation != prev && self.is_stale(prev),
+            "runtime-tool-slot-cancel-abort-invalidates-prev"
+        );
         self.request_cancel();
         if let Some(task) = self.task.take() {
             task.abort();

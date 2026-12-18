@@ -1535,6 +1535,7 @@ impl Database {
             tx,
             Self::get_product_creation_job_on(&mut tx, request_id).await
         );
+        patina_dst::sometimes!(existing.is_some(), "db-product-creation-accept-replay");
         if let Some(existing) = existing {
             rollback_try!(
                 tx,
@@ -1550,13 +1551,13 @@ impl Database {
             if tx.rollback().await.is_err() {
                 return LocalAuthorityResult::DurableFactUnclassified;
             }
-            return LocalAuthorityResult::DurableFactEstablished(Ok(
-                if existing.intent.matches_retry(&candidate) {
-                    ProductCreationAcceptOutcome::Replayed(existing)
-                } else {
-                    ProductCreationAcceptOutcome::Conflict
-                },
-            ));
+            let matches_retry = existing.intent.matches_retry(&candidate);
+            patina_dst::sometimes!(!matches_retry, "db-product-creation-accept-conflict");
+            return LocalAuthorityResult::DurableFactEstablished(Ok(if matches_retry {
+                ProductCreationAcceptOutcome::Replayed(existing)
+            } else {
+                ProductCreationAcceptOutcome::Conflict
+            }));
         }
         let language: Option<String> = rollback_try!(
             tx,
@@ -1596,6 +1597,7 @@ impl Database {
             )
             .await
         );
+        patina_dst::sometimes!(inserted == 0, "db-product-creation-accept-race");
         if inserted == 0 {
             if tx.rollback().await.is_err() {
                 return LocalAuthorityResult::DurableFactUnclassified;
@@ -1641,6 +1643,9 @@ impl Database {
                     ProductCreationAcceptOutcome::Conflict
                 },
             ));
+        }
+        if patina_dst::buggify!("db-product-creation-accept-pre-commit-yield") {
+            tokio::task::yield_now().await;
         }
         if commit.execute(tx).await.is_err() {
             return LocalAuthorityResult::DurableFactUnclassified;
@@ -1714,6 +1719,14 @@ impl Database {
             return Ok(None);
         };
         let generation = job.claim_generation;
+        patina_dst::always!(
+            generation >= 1,
+            "db-product-creation-claim-generation-positive"
+        );
+        patina_dst::always!(
+            job.status == "claimed",
+            "db-product-creation-claim-status-claimed"
+        );
         Ok(Some(ClaimedProductCreationJob {
             claim: ProductCreationClaim {
                 worker_id: worker_id.to_string(),
@@ -1899,6 +1912,14 @@ impl Database {
         )
         .execute(&mut *tx)
         .await?;
+        patina_dst::always!(
+            updated.rows_affected() <= 1,
+            "db-product-creation-stage-single-row"
+        );
+        patina_dst::sometimes!(
+            updated.rows_affected() == 0,
+            "db-product-creation-stage-fence-rejected"
+        );
         tx.commit().await?;
         Ok(updated.rows_affected() == 1)
     }
@@ -1948,7 +1969,16 @@ impl Database {
         let Some(current_attempt_count) = current_attempt_count else {
             return Ok(false);
         };
-        let Some(retry_at) = next_product_creation_retry_at(current_attempt_count, now) else {
+        patina_dst::always!(
+            current_attempt_count >= 0,
+            "db-product-creation-attempt-count-nonneg"
+        );
+        let next_retry_at = next_product_creation_retry_at(current_attempt_count, now);
+        patina_dst::sometimes!(
+            next_retry_at.is_none(),
+            "db-product-creation-retry-exhausted"
+        );
+        let Some(retry_at) = next_retry_at else {
             let updated = crate::list_write::query(
                 "UPDATE product_creation_jobs
                  SET status = 'failed', claim_worker_id = NULL, claim_token = NULL,
@@ -1966,8 +1996,16 @@ impl Database {
             .bind(&claim.token)
             .execute(&self.pool)
             .await?;
+            patina_dst::always!(
+                updated.rows_affected() <= 1,
+                "db-product-creation-fail-single-row"
+            );
             return Ok(updated.rows_affected() == 1);
         };
+        patina_dst::always!(
+            current_attempt_count < PRODUCT_CREATION_MAX_ATTEMPTS,
+            "db-product-creation-retry-within-max-attempts"
+        );
         let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'retry_scheduled', attempt_count = attempt_count + 1,
@@ -1990,6 +2028,10 @@ impl Database {
         .bind(PRODUCT_CREATION_MAX_ATTEMPTS)
         .execute(&self.pool)
         .await?;
+        patina_dst::always!(
+            updated.rows_affected() <= 1,
+            "db-product-creation-retry-single-row"
+        );
         Ok(updated.rows_affected() == 1)
     }
 
@@ -2285,10 +2327,25 @@ impl Database {
         .bind(&input.claim.token)
         .execute(&mut *tx)
         .await?;
+        patina_dst::always!(
+            updated.rows_affected() <= 1,
+            "db-product-creation-publish-single-row"
+        );
+        patina_dst::sometimes!(
+            updated.rows_affected() == 0,
+            "db-product-creation-publish-fence-lost"
+        );
         if updated.rows_affected() != 1 {
             tx.rollback().await?;
             return Ok(false);
         }
+        if patina_dst::buggify!("db-product-creation-publish-pre-commit-yield") {
+            tokio::task::yield_now().await;
+        }
+        let _ = patina_dst::delay!(
+            "db-product-creation-publish-pre-commit",
+            std::time::Duration::from_millis(5)
+        );
         tx.commit().await?;
         Ok(true)
     }
@@ -2590,6 +2647,14 @@ impl Database {
         .bind(&claim.token)
         .execute(&mut *tx)
         .await?;
+        patina_dst::always!(
+            updated.rows_affected() <= 1,
+            "db-product-creation-delivery-single-row"
+        );
+        patina_dst::sometimes!(
+            updated.rows_affected() == 0,
+            "db-product-creation-delivery-fence-lost"
+        );
         if updated.rows_affected() != 1 {
             tx.rollback().await?;
             return Ok(false);

@@ -218,7 +218,9 @@ pub(crate) async fn finalize_report_tx(
     verify_source_tx(tx, assistant, execution, report).await?;
     let result_message_id =
         tool_result_message_id(&assistant.message_id, report.call().tool_use_id.as_str());
-    if let Some(retained) = retained_result_tx(tx, report, &result_message_id).await? {
+    let retained = retained_result_tx(tx, report, &result_message_id).await?;
+    patina_dst::sometimes!(retained.is_some(), "db-goal-checkpoint-retained-replay");
+    if let Some(retained) = retained {
         return Ok(FinalizedGoalReport {
             result: retained,
             committed_goal: None,
@@ -236,11 +238,21 @@ pub(crate) async fn finalize_report_tx(
     .await;
     let (mut result, committed_goal) = match outcome {
         Ok(entry) => {
+            patina_dst::always!(
+                !matches!(
+                    entry.snapshot().state(),
+                    GoalState::Underway | GoalState::Suspended(_)
+                ),
+                "db-goal-checkpoint-terminal-report-state"
+            );
             let output = accepted_output(&entry)?;
             let committed_goal = super::GoalVersionCommittedNotification::new(
                 mutation.owner.clone(),
                 entry.snapshot().version(),
             );
+            if patina_dst::buggify!("db-goal-checkpoint-pre-commit-yield") {
+                tokio::task::yield_now().await;
+            }
             report_tx.commit().await?;
             (
                 ToolResult::success(report.call().tool_use_id.as_str().into(), output),
@@ -259,6 +271,10 @@ pub(crate) async fn finalize_report_tx(
         }
         Err(error) => return Err(error),
     };
+    patina_dst::sometimes!(
+        committed_goal.is_none(),
+        "db-goal-checkpoint-semantic-refusal"
+    );
     result.duration_ms = Some(duration_ms);
     Ok(FinalizedGoalReport {
         result,

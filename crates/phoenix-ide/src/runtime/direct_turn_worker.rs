@@ -280,6 +280,8 @@ impl<D: DirectTurnDispatcher + TerminalObligationDispatcher, C: DirectTurnClock>
     async fn run_startup_recovery_once(
         &self,
     ) -> Result<(), crate::runtime::DatabaseTerminalRecoveryError> {
+        patina_dst::delay!("runtime-recovery-startup-window");
+        patina_dst::sometimes!(true, "runtime-direct-turn-startup-recovery");
         self.settle_terminal_obligations().await?;
         self.dispatcher.reconcile_startup_parents().await
     }
@@ -410,6 +412,10 @@ impl<D: DirectTurnDispatcher + TerminalObligationDispatcher, C: DirectTurnClock>
         if claim.outcome != ClaimOutcome::Started {
             return Ok(());
         }
+        patina_dst::always!(
+            claim.authority.is_some(),
+            "runtime-direct-turn-started-has-authority"
+        );
         let Some(authority) = claim.authority else {
             return Ok(());
         };
@@ -472,12 +478,14 @@ impl<D: DirectTurnDispatcher + TerminalObligationDispatcher, C: DirectTurnClock>
         if let Some(hook) = &self.pre_dispatch_hook {
             hook().await;
         }
+        patina_dst::delay!("runtime-direct-turn-claim-to-preflight");
         let eligibility = self
             .preflight_candidate(&candidate, &authority, &prepared, now)
             .await?;
         match eligibility {
             DirectTurnMaterializationEligibility::Fresh => {}
             DirectTurnMaterializationEligibility::ExactReplay => {
+                patina_dst::sometimes!(true, "runtime-direct-turn-exact-replay");
                 tracing::debug!(
                     turn_id = candidate.turn_id.0,
                     "direct-turn already materialized before dispatch; skipping"
@@ -485,6 +493,7 @@ impl<D: DirectTurnDispatcher + TerminalObligationDispatcher, C: DirectTurnClock>
                 return Ok(());
             }
             DirectTurnMaterializationEligibility::StaleAuthority => {
+                patina_dst::sometimes!(true, "runtime-direct-turn-stale-authority");
                 tracing::debug!(
                     turn_id = candidate.turn_id.0,
                     "direct-turn authority stale before dispatch; skipping"
@@ -501,6 +510,7 @@ impl<D: DirectTurnDispatcher + TerminalObligationDispatcher, C: DirectTurnClock>
             .dispatch(&candidate.conversation.0, event)
             .await
         {
+            patina_dst::sometimes!(true, "runtime-direct-turn-dispatch-failed-released");
             self.release(authority, now)
                 .await
                 .map_err(|release_error| {

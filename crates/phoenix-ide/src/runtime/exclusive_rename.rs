@@ -7,6 +7,7 @@ pub(super) unsafe fn renameat_exclusive(
     destination_directory: libc::c_int,
     destination: *const libc::c_char,
 ) -> libc::c_int {
+    patina_dst::delay!("runtime-exclusive-rename-before");
     // SAFETY: caller supplies valid descriptors and NUL-terminated names.
     let result = unsafe {
         libc::syscall(
@@ -19,6 +20,7 @@ pub(super) unsafe fn renameat_exclusive(
         )
     };
     if result == 0 {
+        patina_dst::sometimes!(true, "runtime-exclusive-rename-succeeded");
         0
     } else {
         -1

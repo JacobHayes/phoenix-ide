@@ -1,7 +1,0 @@
-[workspace]
-resolver = "2"
-members = ["guest", "driver"]
-
-[profile.release]
-debug-assertions = true
-overflow-checks = true

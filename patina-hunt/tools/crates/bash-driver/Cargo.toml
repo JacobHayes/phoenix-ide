@@ -1,9 +1,0 @@
-[package]
-name = "bash-driver"
-edition.workspace = true
-version.workspace = true
-
-[dependencies]
-ephyra = { git = "https://github.com/JacobHayes/ephyra", branch = "feat/patina-integration" }
-ephyra-patina = { git = "https://github.com/JacobHayes/patina", branch = "feat/hyp-ephyra-integration" }
-tempfile = "3"

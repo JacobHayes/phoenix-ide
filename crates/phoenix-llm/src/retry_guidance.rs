@@ -18,15 +18,34 @@ impl RetryAfter {
     }
 
     fn classify(duration: Duration) -> Self {
-        if duration <= MAX_AUTOMATIC_RETRY_AFTER {
+        let result = if duration <= MAX_AUTOMATIC_RETRY_AFTER {
             Self::WithinLimit(duration)
         } else {
             Self::ExceedsLimit(duration)
-        }
+        };
+        patina_dst::always!(
+            match result {
+                Self::WithinLimit(d) => d <= MAX_AUTOMATIC_RETRY_AFTER,
+                Self::ExceedsLimit(d) => d > MAX_AUTOMATIC_RETRY_AFTER,
+            },
+            "llm-retry-after-bounds"
+        );
+        patina_dst::sometimes!(
+            matches!(result, Self::WithinLimit(_)),
+            "llm-retry-after-within-limit"
+        );
+        patina_dst::sometimes!(
+            matches!(result, Self::ExceedsLimit(_)),
+            "llm-retry-after-exceeds-limit"
+        );
+        result
     }
 }
 
 pub(crate) fn retry_after_from_headers(headers: &HeaderMap) -> Option<RetryAfter> {
+    if patina_dst::buggify!("llm-retry-after-jitter") {
+        return Some(RetryAfter::WithinLimit(Duration::from_millis(50)));
+    }
     retry_after_from_headers_at(headers, SystemTime::now())
 }
 
@@ -39,11 +58,13 @@ fn retry_after_from_headers_at(headers: &HeaderMap, now: SystemTime) -> Option<R
             return Some(RetryAfter::classify(Duration::from_secs(seconds)));
         }
         if let Ok(deadline) = httpdate::parse_http_date(value.trim()) {
-            return deadline.duration_since(now).ok().map(RetryAfter::classify);
+            let parsed = deadline.duration_since(now).ok().map(RetryAfter::classify);
+            patina_dst::sometimes!(parsed.is_some(), "llm-retry-after-http-date");
+            return parsed;
         }
     }
 
-    ["retry-after-ms", "x-retry-after-ms"]
+    let fallback = ["retry-after-ms", "x-retry-after-ms"]
         .into_iter()
         .find_map(|name| {
             headers
@@ -52,7 +73,9 @@ fn retry_after_from_headers_at(headers: &HeaderMap, now: SystemTime) -> Option<R
                 .and_then(|value| value.trim().parse::<u64>().ok())
                 .map(Duration::from_millis)
                 .map(RetryAfter::classify)
-        })
+        });
+    patina_dst::sometimes!(fallback.is_some(), "llm-retry-after-ms-fallback");
+    fallback
 }
 
 #[cfg(test)]

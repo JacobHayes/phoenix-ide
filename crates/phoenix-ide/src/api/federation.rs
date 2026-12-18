@@ -773,6 +773,11 @@ pub async fn send_remote_conversation_message(
     if request.destination_instance_id != peer.instance_id() {
         return Err(FederationClientError::DestinationMismatch);
     }
+    patina_dst::always!(
+        request.destination_instance_id == peer.instance_id(),
+        "runtime-federation-send-destination-matches-peer"
+    );
+    patina_dst::delay!("runtime-federation-send-window");
     let caller = local_db.instance_id().await?;
     let endpoint = format!(
         "{}api/federation/peer/send-conversation-message",
@@ -791,6 +796,10 @@ pub async fn send_remote_conversation_message(
         append_bounded_response_chunk(&mut bytes, &chunk?, MAX_REMOTE_RESPONSE_BYTES)?;
     }
     let mut response = decode_remote_send_response(status, &bytes, caller, request)?;
+    patina_dst::sometimes!(
+        matches!(response.receipt, RemoteSendReceipt::Duplicate { .. }),
+        "runtime-federation-send-duplicate-receipt"
+    );
     if let RemoteSendReceipt::Accepted { acceptance }
     | RemoteSendReceipt::Duplicate { acceptance } = &mut response.receipt
     {
@@ -2384,6 +2393,7 @@ async fn send_bounded_peer_request<T: serde::de::DeserializeOwned>(
     endpoint: String,
     body: &impl Serialize,
 ) -> Result<T, FederationClientError> {
+    patina_dst::delay!("runtime-federation-peer-request-window");
     let response = remote_query_client(peer.federation, &peer.connection.tls_trust)?
         .post(endpoint)
         .bearer_auth(peer.connection.bearer_credential.expose())
@@ -2391,6 +2401,7 @@ async fn send_bounded_peer_request<T: serde::de::DeserializeOwned>(
         .send()
         .await?;
     let status = response.status();
+    patina_dst::sometimes!(!status.is_success(), "runtime-federation-peer-request-rejected");
     let mut bytes = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {

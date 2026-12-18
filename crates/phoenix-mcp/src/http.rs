@@ -237,6 +237,9 @@ impl HttpTransport {
                     .get("retry-after")
                     .and_then(|value| value.to_str().ok())
                     .and_then(parse_retry_after);
+                if status.as_u16() == 429 {
+                    patina_dst::sometimes!(retry_after.is_some(), "mcp-http-429-retry-after");
+                }
                 Err(TransportError::RetryableHttp {
                     status: status.as_u16(),
                     retry_after,
@@ -245,6 +248,7 @@ impl HttpTransport {
             401 => Err(TransportError::Unauthorized { www_authenticate }),
             403 => Err(TransportError::InsufficientScope { www_authenticate }),
             404 if sent_session_id.is_some() => {
+                patina_dst::sometimes!(true, "mcp-http-404-session-expired");
                 // The server-side session is gone (REQ-MCP-005). The stored
                 // id is deliberately NOT cleared: recovery replaces this
                 // whole transport (the fresh one re-initializes with no
@@ -463,6 +467,7 @@ impl HttpTransport {
         sink: &dyn ServerMessageSink,
     ) -> Result<Value, TransportError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        patina_dst::always!(id > 0, "mcp-http-request-id-nonzero");
         let body = json_rpc_request(id, method, params);
 
         let (builder, sent_session_id) = self.post(timeout);
@@ -493,6 +498,7 @@ impl HttpTransport {
             .to_ascii_lowercase();
 
         let result = if content_type.starts_with("text/event-stream") {
+            patina_dst::sometimes!(true, "mcp-http-sse-reply");
             // A stream of JSON-RPC messages delivered as SSE events; the
             // correlated reply ends the wait (REQ-MCP-004).
             let mut framer = SseFramer::new();
@@ -500,9 +506,21 @@ impl HttpTransport {
             let mut outcome = None;
             'read: while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|e| Self::classify_request_error(e, method))?;
-                let payloads = framer.push(&chunk).map_err(|e| {
-                    TransportError::Protocol(format!("SSE stream for '{method}' rejected: {e}"))
-                })?;
+                let payloads = if patina_dst::buggify!("mcp-http-chunk-boundary") && chunk.len() > 1
+                {
+                    let mid = chunk.len() / 2;
+                    let mut combined = framer.push(&chunk[..mid]).map_err(|e| {
+                        TransportError::Protocol(format!("SSE stream for '{method}' rejected: {e}"))
+                    })?;
+                    combined.extend(framer.push(&chunk[mid..]).map_err(|e| {
+                        TransportError::Protocol(format!("SSE stream for '{method}' rejected: {e}"))
+                    })?);
+                    combined
+                } else {
+                    framer.push(&chunk).map_err(|e| {
+                        TransportError::Protocol(format!("SSE stream for '{method}' rejected: {e}"))
+                    })?
+                };
                 for data in payloads {
                     if let Some(found) = self.dispatch_sse_data(&data, id, method, sink) {
                         outcome = Some(found);
@@ -750,6 +768,12 @@ impl ServerStream {
                     // A remembered server `retry:` governs the delay; otherwise
                     // local backoff applies and ramps when unproductive.
                     let delay = retry_hint.unwrap_or(backoff);
+                    patina_dst::always!(
+                        delay >= Self::RETRY_MIN && delay <= Self::BACKOFF_MAX,
+                        "mcp-http-stream-backoff-bounded"
+                    );
+                    patina_dst::sometimes!(true, "mcp-http-stream-reconnect");
+                    patina_dst::delay!("mcp-http-reconnect-backoff", Duration::from_millis(25));
                     tracing::debug!(
                         server = %self.name,
                         reason,
@@ -833,6 +857,7 @@ impl ServerStream {
             // `ready` on a dead session (REQ-MCP-005); a re-GET on the dead
             // session would only 404 again.
             404 if self.session_id.is_some() => {
+                patina_dst::sometimes!(true, "mcp-http-stream-404-reset");
                 self.sink.on_session_reset();
                 Some(StreamOutcome::Fatal(
                     "GET stream session expired (HTTP 404)".to_string(),
@@ -879,15 +904,18 @@ impl ServerStream {
         let mut stream = response.bytes_stream();
         let reason = loop {
             match stream.next().await {
-                Some(Ok(chunk)) => match framer.push(&chunk) {
-                    Ok(payloads) => {
-                        for data in payloads {
-                            self.dispatch(&data);
-                            delivered = true;
+                Some(Ok(chunk)) => {
+                    patina_dst::delay!("mcp-http-stream-chunk-boundary", Duration::from_millis(10));
+                    match framer.push(&chunk) {
+                        Ok(payloads) => {
+                            for data in payloads {
+                                self.dispatch(&data);
+                                delivered = true;
+                            }
                         }
+                        Err(e) => break format!("GET stream rejected: {e}"),
                     }
-                    Err(e) => break format!("GET stream rejected: {e}"),
-                },
+                }
                 Some(Err(e)) => break format!("GET stream read error: {e}"),
                 None => match framer.finish() {
                     Ok(last) => {
@@ -1010,6 +1038,10 @@ impl SseFields {
                     });
                 }
                 self.data_lines.push(value.to_string());
+                patina_dst::always!(
+                    self.pending_bytes <= self.max_event_bytes,
+                    "mcp-http-sse-pending-bounded"
+                );
             }
             // The `id` field sets the persistent last event id. An empty value
             // resets it so the next reconnect omits Last-Event-ID; a NUL value

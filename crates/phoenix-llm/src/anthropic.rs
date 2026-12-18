@@ -849,6 +849,7 @@ pub async fn complete_streaming(
     let mut stream = response.bytes_stream();
 
     'outer: while let Some(chunk) = stream.next().await {
+        patina_dst::delay!("llm-anthropic-chunk-boundary", Duration::from_millis(10));
         let chunk = chunk.map_err(|e| LlmError::network(format!("Stream error: {e}")))?;
         let events = sse
             .push(&chunk)
@@ -868,6 +869,7 @@ pub async fn complete_streaming(
                 return Err(e);
             }
             if acc.done {
+                patina_dst::sometimes!(true, "llm-anthropic-stream-done");
                 break 'outer;
             }
         }

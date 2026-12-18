@@ -1,14 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/phoenix-bash-display", "crates/phoenix-browser", "crates/phoenix-core", "crates/phoenix-db", "crates/phoenix-drive-turn", "crates/phoenix-ide", "crates/phoenix-launchd", "crates/phoenix-agents", "crates/phoenix-llm", "crates/phoenix-markdown", "crates/phoenix-markdown-ffi", "crates/phoenix-mcp", "crates/phoenix-skills", "crates/phoenix-state-machine", "crates/phoenix-svg", "crates/phoenix-terminal", "crates/phoenix-tls", "crates/phoenix-tools", "crates/phoenix-time", "crates/phoenix-workflow"]
-exclude = [
-    "patina-hunt",
-    "patina-hunt/db/driver",
-    "patina-hunt/db/guest",
-    "patina-hunt/mcp",
-    "patina-hunt/runtime",
-    "patina-hunt/tools",
-]
+members = ["crates/phoenix-bash-display", "crates/phoenix-browser", "crates/phoenix-core", "crates/phoenix-db", "crates/phoenix-drive-turn", "crates/phoenix-ide", "crates/phoenix-launchd", "crates/phoenix-agents", "crates/phoenix-llm", "crates/phoenix-markdown", "crates/phoenix-markdown-ffi", "crates/phoenix-mcp", "crates/phoenix-skills", "crates/phoenix-state-machine", "crates/phoenix-svg", "crates/phoenix-terminal", "crates/phoenix-tls", "crates/phoenix-tools", "crates/phoenix-time", "crates/phoenix-workflow", "patina-hunt"]
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
@@ -48,6 +40,8 @@ chromiumoxide = { version = "0.9", default-features = false }
 chrono = "0.4"
 chrono-tz = "0.10"
 datadog-opentelemetry = "0.6"
+ephyra = { git = "https://github.com/JacobHayes/ephyra", branch = "feat/patina-integration" }
+ephyra-patina = { git = "https://github.com/JacobHayes/patina", branch = "feat/hyp-ephyra-integration" }
 flate2 = "1"
 fs2 = "0.4"
 futures = "0.3"
@@ -70,6 +64,7 @@ opentelemetry = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false }
 opentelemetry-proto = { version = "=0.33.0", default-features = false }
 opentelemetry_sdk = "0.33"
+patina-dst = { git = "https://github.com/JacobHayes/patina", branch = "feat/hyp-ephyra-integration" }
 percent-encoding = "2.3"
 phoenix-agents = { path = "crates/phoenix-agents" }
 phoenix-bash-display = { path = "crates/phoenix-bash-display" }
@@ -138,6 +133,14 @@ xmlparser = "0.13"
 
 [profile.release]
 debug = true  # Include debug symbols for production debugging
+
+# Deterministic simulation testing profile: release speed with debug assertions
+# and integer overflow checks enabled for both `phoenix_ide` and `patina-hunt` guests.
+[profile.dst]
+inherits = "release"
+debug = true
+debug-assertions = true
+overflow-checks = true
 
 # Size-optimized profile for the primary distributed binary. The `release`
 # profile keeps full debug symbols (for core-dump symbolication of a running

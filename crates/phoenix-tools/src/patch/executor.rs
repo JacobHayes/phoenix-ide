@@ -11,12 +11,23 @@ pub fn execute_effects(effects: &[PatchEffect]) -> Result<(), io::Error> {
         match effect {
             PatchEffect::WriteFile { path, content } => {
                 // Create parent directories if needed
+                let mut created_parents = false;
                 if let Some(parent) = path.parent() {
                     if !parent.as_os_str().is_empty() && !parent.exists() {
                         fs::create_dir_all(parent)?;
+                        created_parents = true;
                     }
                 }
+                patina_dst::sometimes!(created_parents, "tools-patch-exec-create-parents");
+                let _ = patina_dst::delay!(
+                    "tools-patch-exec-write-delay",
+                    std::time::Duration::from_millis(25)
+                );
                 fs::write(path, content)?;
+                patina_dst::emit(
+                    "tools-patch-write",
+                    &[("bytes", patina_dst::Value::from(content.len()))],
+                );
             }
         }
     }

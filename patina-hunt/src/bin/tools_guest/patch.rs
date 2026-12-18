@@ -70,12 +70,11 @@ fn parse_arg(args: &[String], flag: &str) -> Option<String> {
         .map(|w| w[1].clone())
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let seed: u64 = parse_arg(&args, "--seed")
+pub fn run(args: &[String]) {
+    let seed: u64 = parse_arg(args, "--seed")
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
-    let lines: usize = parse_arg(&args, "--lines")
+    let lines: usize = parse_arg(args, "--lines")
         .and_then(|s| s.parse().ok())
         .unwrap_or(120);
     let steps: usize = parse_arg(&args, "--steps")

@@ -76,7 +76,7 @@ impl RecoveryDecision {
 
 #[must_use]
 pub fn decide_recovery(messages: &[Message], tail_status: &RecoveryTailStatus) -> RecoveryDecision {
-    match (messages.last(), tail_status) {
+    let decision = match (messages.last(), tail_status) {
         (None, RecoveryTailStatus::Empty) => should_auto_continue(messages, None),
         (
             Some(projected_tail),
@@ -88,7 +88,33 @@ pub fn decide_recovery(messages: &[Message], tail_status: &RecoveryTailStatus) -
             should_auto_continue(messages, *settlement)
         }
         _ => RecoveryDecision::idle(RecoveryReason::TranscriptChanged),
-    }
+    };
+    patina_dst::always!(
+        !matches!(
+            decision.state,
+            ConvState::ToolExecuting { .. }
+                | ConvState::CancellingTool { .. }
+                | ConvState::CancellingSubAgents { .. }
+        ),
+        "runtime-recovery-never-stuck-tool-or-cancelling"
+    );
+    patina_dst::always!(
+        decision.needs_auto_continue == matches!(decision.state, ConvState::LlmRequesting { .. }),
+        "runtime-recovery-decision-state-consistent"
+    );
+    patina_dst::sometimes!(
+        decision.needs_auto_continue,
+        "runtime-recovery-resumes-auto-continue"
+    );
+    patina_dst::sometimes!(
+        decision.reason == RecoveryReason::TranscriptChanged,
+        "runtime-recovery-transcript-changed"
+    );
+    patina_dst::sometimes!(
+        decision.reason == RecoveryReason::RestartLoopDetected,
+        "runtime-recovery-restart-loop-detected"
+    );
+    decision
 }
 
 /// Analyze messages to determine if a conversation needs auto-continuation.
@@ -161,11 +187,21 @@ pub fn should_auto_continue(
         });
     }
 
-    if restart_recovery_exhausted(messages) {
+    let decision = if restart_recovery_exhausted(messages) {
         RecoveryDecision::idle(RecoveryReason::RestartLoopDetected)
     } else {
         RecoveryDecision::auto_continue()
-    }
+    };
+    patina_dst::always!(
+        !matches!(
+            decision.state,
+            ConvState::ToolExecuting { .. }
+                | ConvState::CancellingTool { .. }
+                | ConvState::CancellingSubAgents { .. }
+        ),
+        "runtime-recovery-should-auto-continue-safe-state"
+    );
+    decision
 }
 
 /// If `message` is a hidden dismissal marker, return the matching recovery

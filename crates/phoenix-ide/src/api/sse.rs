@@ -93,6 +93,7 @@ impl SseStreamAudience {
                 }
             }
         }
+        patina_dst::always!(self.allows(&event), "runtime-sse-audience-filter-holds");
         Some(event)
     }
 }
@@ -128,6 +129,7 @@ async fn enrich_update_opening(
                 display_data: committed_display,
                 opening: read,
             }) => {
+                patina_dst::sometimes!(true, "runtime-sse-opening-superseded-reconciled");
                 tracing::debug!(%message_id, ?transcript_generation, committed_generation,
                     "reconciling superseded SSE opening update from committed state");
                 *content = committed_content;
@@ -242,12 +244,20 @@ pub fn sse_stream(
     init_trace: Option<SseInitTrace>,
     audience: SseStreamAudience,
 ) -> impl IntoResponse {
+    patina_dst::always!(
+        matches!(init_event, SseEvent::Init { .. }),
+        "runtime-sse-init-first"
+    );
     let init_db = db.clone();
     let init = futures::stream::once(async move {
         let serialization_started = phoenix_time::Instant::now();
         let event = prepare_sse_delivery(&init_db, init_event, audience)
             .await?
             .expect("init is visible to every SSE audience");
+        patina_dst::always!(
+            matches!(event, SseEvent::Init { .. }),
+            "runtime-sse-prepared-init-is-init"
+        );
         let event = project_sse_event(&init_db, audience, event).await;
         if let Some(trace) = init_trace {
             trace.record_ms("stream.serialization_ms", serialization_started.elapsed());
@@ -260,6 +270,8 @@ pub fn sse_stream(
     let broadcasts = BroadcastStream::new(broadcast_rx)
         .take_while(move |result| match result {
             Err(BroadcastStreamRecvError::Lagged(n)) => {
+                patina_dst::always!(*n > 0, "runtime-sse-lag-positive");
+                patina_dst::sometimes!(true, "runtime-sse-broadcast-lagged");
                 tracing::warn!(conv_id = %conv_id, lagged_by = n,
                     "SSE broadcast lagged; closing stream so client reconnects and resyncs");
                 false
@@ -269,7 +281,12 @@ pub fn sse_stream(
         .then(move |result| {
             let db = db.clone();
             async move {
+                patina_dst::delay!("runtime-sse-delivery-backpressure");
                 let event = result.expect("lagged stream is closed before delivery");
+                patina_dst::always!(
+                    !matches!(event, SseEvent::Init { .. }),
+                    "runtime-sse-broadcast-never-init"
+                );
                 match prepare_sse_delivery(&db, event, audience).await? {
                     Some(event) => Ok(Some(project_sse_event(&db, audience, event).await)),
                     None => Ok(None),

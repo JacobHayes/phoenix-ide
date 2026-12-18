@@ -40,13 +40,28 @@ pub(super) fn find_all_exact(content: &str, old_text: &str) -> Vec<EditSpec> {
     if old_text.is_empty() {
         return Vec::new();
     }
-    content
+    let specs: Vec<EditSpec> = content
         .match_indices(old_text)
         .map(|(offset, _)| EditSpec {
             offset,
             length: old_text.len(),
         })
-        .collect()
+        .collect();
+    patina_dst::always!(
+        specs.iter().all(|s| {
+            s.offset + s.length <= content.len()
+                && content.is_char_boundary(s.offset)
+                && content.is_char_boundary(s.offset + s.length)
+        }),
+        "tools-patch-exact-all-bounds"
+    );
+    patina_dst::always!(
+        specs
+            .windows(2)
+            .all(|w| w[0].offset + w[0].length <= w[1].offset),
+        "tools-patch-exact-all-monotonic"
+    );
+    specs
 }
 
 /// Find a unique match for `old_text` in `content`
@@ -68,21 +83,60 @@ pub(super) fn find_unique_match(content: &str, old_text: &str) -> Result<EditSpe
 
     if let Some(outcome) = find_dedent_match(content, old_text) {
         match outcome {
-            MatchOutcome::Unique(spec) => return Ok(spec),
+            MatchOutcome::Unique(spec) => {
+                patina_dst::sometimes!(true, "tools-patch-fuzzy-dedent-hit");
+                patina_dst::always!(
+                    spec.offset + spec.length <= content.len()
+                        && content.is_char_boundary(spec.offset)
+                        && content.is_char_boundary(spec.offset + spec.length),
+                    "tools-patch-dedent-char-boundary",
+                    "offset={} len={} content_len={}",
+                    spec.offset,
+                    spec.length,
+                    content.len()
+                );
+                return Ok(spec);
+            }
             MatchOutcome::Duplicate(diagnostics) => duplicate.get_or_insert(diagnostics),
         };
     }
 
     if let Some(outcome) = find_trimmed_match(content, old_text) {
         match outcome {
-            MatchOutcome::Unique(spec) => return Ok(spec),
+            MatchOutcome::Unique(spec) => {
+                patina_dst::sometimes!(true, "tools-patch-fuzzy-trimmed-hit");
+                patina_dst::always!(
+                    spec.offset + spec.length <= content.len()
+                        && content.is_char_boundary(spec.offset)
+                        && content.is_char_boundary(spec.offset + spec.length),
+                    "tools-patch-trimmed-char-boundary",
+                    "offset={} len={} content_len={}",
+                    spec.offset,
+                    spec.length,
+                    content.len()
+                );
+                return Ok(spec);
+            }
             MatchOutcome::Duplicate(diagnostics) => duplicate.get_or_insert(diagnostics),
         };
     }
 
     if let Some(outcome) = find_normalised_match(content, old_text) {
         match outcome {
-            MatchOutcome::Unique(spec) => return Ok(spec),
+            MatchOutcome::Unique(spec) => {
+                patina_dst::sometimes!(true, "tools-patch-fuzzy-confusable-hit");
+                patina_dst::always!(
+                    spec.offset + spec.length <= content.len()
+                        && content.is_char_boundary(spec.offset)
+                        && content.is_char_boundary(spec.offset + spec.length),
+                    "tools-patch-confusable-char-boundary",
+                    "offset={} len={} content_len={}",
+                    spec.offset,
+                    spec.length,
+                    content.len()
+                );
+                return Ok(spec);
+            }
             MatchOutcome::Duplicate(diagnostics) => duplicate.get_or_insert(diagnostics),
         };
     }
@@ -250,7 +304,7 @@ fn duplicate_match_diagnostics_from_ranges(
     ranges: impl Iterator<Item = (usize, usize)>,
 ) -> DuplicateMatchDiagnostics {
     let mut reported = Vec::new();
-    let mut total = 0;
+    let mut total: usize = 0;
 
     for (offset, len) in ranges {
         total += 1;
@@ -262,9 +316,18 @@ fn duplicate_match_diagnostics_from_ranges(
         }
     }
 
+    let omitted = total.saturating_sub(reported.len());
+    patina_dst::always!(
+        reported.len() <= MAX_DUPLICATE_LOCATIONS && total == reported.len() + omitted,
+        "tools-patch-duplicate-diag-counts",
+        "total={} reported={} omitted={}",
+        total,
+        reported.len(),
+        omitted
+    );
     DuplicateMatchDiagnostics {
         total,
-        omitted: total.saturating_sub(reported.len()),
+        omitted,
         reported,
     }
 }
@@ -446,7 +509,10 @@ fn find_normalised_match(content: &str, old_text: &str) -> Option<MatchOutcome> 
     // `skel_old == old_text`: the confusable may live in the FILE (e.g. the file
     // uses `…` while old_text is the ASCII `...`) — a non-ASCII file still runs
     // the full pass so that recovery works.
-    if skel_old == old_text && content.is_ascii() {
+    if skel_old == old_text
+        && content.is_ascii()
+        && !patina_dst::buggify!("tools-patch-bypass-ascii-skeleton-fastpath")
+    {
         return None;
     }
 
@@ -465,6 +531,13 @@ fn find_normalised_match(content: &str, old_text: &str) -> Option<MatchOutcome> 
         }
     }
     skel_to_orig.push(content.len());
+    patina_dst::always!(
+        skel_to_orig.len() == skel_content.len() + 1,
+        "tools-patch-skeleton-map-len",
+        "map_len={} skel_len={}",
+        skel_to_orig.len(),
+        skel_content.len()
+    );
 
     // Keep only matches aligned to whole original characters: the mapped
     // original slice must itself skeletonise back to skel_old. A needle landing

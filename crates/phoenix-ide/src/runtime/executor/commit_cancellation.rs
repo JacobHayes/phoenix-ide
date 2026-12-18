@@ -110,6 +110,11 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
     }
 
     pub(super) fn retain_cancellation_input(&mut self, input: CancellationInput) {
+        patina_dst::always!(
+            !self.has_pending_cancellation(),
+            "runtime-commit-cancel-no-double-pending"
+        );
+        patina_dst::sometimes!(true, "runtime-cancel-during-commit");
         debug_assert!(!self.has_pending_cancellation());
         let retained = self.cancellation_custody.take_closing().filter(|cutoff| {
             let current = self.foreground_dispatch.owns_batch_origin(&cutoff.origin);
@@ -139,11 +144,14 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         if !matches!(cutoff.phase, CutoffPhase::Pending) {
             return;
         }
-        if self.foreground_dispatch.owns_batch_origin(&cutoff.origin) {
+        let owns_origin = self.foreground_dispatch.owns_batch_origin(&cutoff.origin);
+        patina_dst::always!(owns_origin, "runtime-cancel-cutoff-owns-origin");
+        if owns_origin {
             self.foreground_dispatch.force_retire_batch_resources();
         } else {
             tracing::error!("cancellation resource cutoff lost its exact batch origin");
         }
+        patina_dst::sometimes!(true, "runtime-cancel-resource-cutoff-serviced");
         cutoff.phase = CutoffPhase::Serviced;
     }
 
@@ -151,6 +159,7 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         &mut self,
         write: impl Future<Output = Result<(), String>> + Send,
     ) -> Result<(), String> {
+        patina_dst::delay!("runtime-commit-before-await");
         tokio::pin!(write);
         loop {
             let observe = self.foreground_dispatch.has_open_batch_controls()
@@ -166,7 +175,10 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
                 biased;
                 input = async { self.cancellation_input_rx.as_mut().expect("open cancellation inbox").recv().await }, if observe => {
                     match input {
-                        Some(input) => self.retain_cancellation_input(input),
+                        Some(input) => {
+                            patina_dst::sometimes!(true, "runtime-cancel-observed-during-batch-commit");
+                            self.retain_cancellation_input(input);
+                        }
                         None => self.cancellation_input_rx = None,
                     }
                 }
@@ -196,6 +208,7 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
     }
 
     pub(super) async fn settle_cancellation_input(&mut self) -> Option<RuntimeExitDisposition> {
+        patina_dst::delay!("runtime-cancel-before-settle");
         let ObservedCancellation { input, cutoff } = self
             .cancellation_custody
             .take_pending()
@@ -221,8 +234,13 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
                 .await
                 .map(|()| AcknowledgedEventOutcome::Settled)
         };
+        patina_dst::always!(
+            matches!(self.cancellation_custody, CancellationCustody::Applying(_)),
+            "runtime-cancel-custody-applying-owned"
+        );
         let CancellationCustody::Applying(cutoff) = std::mem::take(&mut self.cancellation_custody)
         else {
+            patina_dst::unreachable!("runtime-cancel-custody-lost");
             unreachable!("one semantic cancellation owns its custody")
         };
         let original_cutoff = cutoff.as_ref().map(|cutoff| cutoff.at);
@@ -233,6 +251,7 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
                 .fatal_local_authority_fence
                 .fatal_authority_loss_is_latched()
         {
+            patina_dst::sometimes!(true, "runtime-cancel-cutoff-expired-on-settle");
             self.handle_cancelling_tool_timeout().await;
         }
         let fatal = self

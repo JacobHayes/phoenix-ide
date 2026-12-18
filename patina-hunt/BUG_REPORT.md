@@ -2,19 +2,20 @@
 
 This report documents the results of a multi-domain Deterministic Simulation Testing (DST) and property-based fuzzing campaign against `phoenix-ide` using **[Patina](https://github.com/JacobHayes/patina)** (`0.21.0`, `feat/hyp-ephyra-integration` with `ephyra-patina` and `patina-rules`) and **[Ephyra](https://github.com/JacobHayes/ephyra)** (`feat/patina-integration`).
 
-All harnesses live in [`patina-hunt/`](./README.md) and are excluded from the root `phoenix-ide` Cargo workspace. **Zero production source files under `crates/` were modified.**
+All DST guests, rules, and the unified driver live in [`patina-hunt/`](./README.md) (a single root workspace member), with pure Ephyra property tests in `crates/{phoenix-tools,phoenix-mcp,phoenix-llm}/tests/ephyra_props.rs`. In Phase 2, the 5 target crates under `crates/` were instrumented with zero-cost `patina-dst` SDK sites (`always!`, `sometimes!`, `unreachable!`, `buggify!`, `delay!`, `emit`) with zero behavioral changes outside Patina.
 
 ---
 
 ## Executive Summary
 
-- **9 verified true bugs** across `phoenix-tools`, `phoenix-db`, `phoenix-mcp`, `phoenix-llm`, and `phoenix-ide` (**6 High**, **3 Medium**).
+- **9 verified true `phoenix-ide` bugs** across `phoenix-tools`, `phoenix-db`, `phoenix-mcp`, `phoenix-llm`, and `phoenix-ide` (**6 High**, **3 Medium**).
+- **1 genuine upstream SQLite FTS5 bug** discovered by Patina's deterministic scheduler (`fts5IntegrityMethod` missing `fts5NewTransaction(pTab)`, reproducing 100% natively in 55 lines of single-threaded C on both SQLite 3.45.1 and 3.51.3; zero on-disk database corruption — see [SQLite Findings & Triage](#sqlite-findings--triage)).
 - Every bug was independently reproduced and verified against unpatched `main` with a deterministic minimal reproducer (Ephyra replay seed or Patina deterministic run/replay).
 - **Honest provenance** (audited from full agent transcripts):
-  - **1/9** purely discovered by Patina/Ephyra (`BUG-005`)
+  - **1/9** `phoenix-ide` bugs purely discovered by Patina/Ephyra (`BUG-005`), plus the **upstream SQLite FTS5 bug**
   - **3/9** mixed — general harness / sibling audit + code-reading suspicion (`BUG-004`, `BUG-006`, `BUG-009`)
   - **5/9** spotted by reading code first, then confirmed & shrunk end-to-end by Ephyra (`BUG-001`, `BUG-002`, `BUG-003`, `BUG-007`, `BUG-008`)
-- **No SQLite bugs found:** All SQLite anomalies (`fts5: checksum mismatch` and `pread64 EIO -> SQLITE_CORRUPT`) were forensically triaged as non-bugs with zero on-disk database corruption (see [SQLite Findings & Triage](#sqlite-findings--triage)).
+- **Phase 2 (`patina-dst` SDK + `--buggify`):** 393 SDK sites instrumented across all 5 crates, workspace unified into 1 `patina-hunt/` crate, and full `--buggify` + fault-injection sweeps completed with **0 false `always!` assertions** and **0 new bugs** beyond `BUG-001`..`BUG-009` + the upstream SQLite FTS5 bug (see [Phase 2: SDK Instrumentation, Workspace Unification & `--buggify` Sweeps](#phase-2-sdk-instrumentation-workspace-unification--buggify-sweeps)).
 
 | ID | Severity | Crate / Location | Summary | How Found | Provenance |
 |---|---|---|---|---|---|
@@ -236,19 +237,58 @@ To avoid overstating what DST/fuzzing found on its own vs. what the LLM agents n
 
 ## SQLite Findings & Triage
 
-**Short answer: No verified SQLite bugs were found.** Every SQLite-related anomaly observed during `hunt-db` was either a `phoenix-db` transaction-mode bug (`BUG-004`/`BUG-006`), documented SQLite error mapping, or an in-process Patina/SQLite multi-connection WAL-SHM visibility interaction with **zero on-disk corruption**:
+**Short answer: We discovered 1 genuine upstream SQLite FTS5 bug** (reproducing 100% natively in single-threaded C on both SQLite 3.45.1 and 3.51.3 with zero on-disk corruption), while the other SQLite anomalies were `phoenix-db` transaction-mode bugs (`BUG-004`/`BUG-006`) or documented `pread64 EIO` error mapping:
 
-1. **`fts5: checksum mismatch for table "message_fts"` during `crash-durability` sweeps (`seeds 5203, 9561`):**
-   - **Observed:** 2/50 `crash-durability` runs failed at the end of `boot-4` with `PRAGMA integrity_check returned: ["fts5: checksum mismatch for table \"message_fts\""]`.
-   - **Forensic re-testing proved:**
-     - `boot-3/post-crash/durability.db` is **100% healthy** (passes `PRAGMA integrity_check` and FTS5 integrity-check in both host `sqlite3` 3.45.1 and bundled SQLite 3.51.3).
-     - Even after checkpointing with `PRAGMA wal_checkpoint(TRUNCATE)` (0-byte WAL, no `-shm`) and running `db-guest --mode crash_durability` under Patina with **zero crash faults and zero disk faults**, it still deterministically fails on `seed=1, 4, 5, 5203` — **only** when `/work/checkpointed.log` has 3 lines (warming up all 4 `SqlitePool` connections before the write phase; 0 or 1 lines pass).
-     - **The DB on disk is NOT corrupted:** immediately reopening `/work/durability.db` in a fresh process inside the exact same Patina run — with both host `sqlite3` 3.45.1 (`ok`, 7 rows) and `db-guest --mode migrate` (bundled SQLite 3.51.3, exit 0) — passes `PRAGMA integrity_check` cleanly.
-     - **Mechanism:** Inside the single `db-guest` process under Patina, `t2` runs `PRAGMA wal_checkpoint(FULL)` (resetting the WAL), `t3` runs `finish_rerunnable_close` (starting a fresh WAL at offset 0 and inserting the 7th FTS5 row), and `t4` immediately runs `PRAGMA integrity_check` (299 `mprotect` calls; Patina logs `mmap-dirty` on `/work/durability.db-shm`). `t4` observes an in-process stale FTS5 view across pooled connections — an **in-process Patina `MAP_SHARED` `-shm` emulation / SQLite 3.51.3 multi-connection WAL-reset interaction**, not a `phoenix-db` bug and not on-disk SQLite corruption.
+1. **Upstream SQLite FTS5 bug — `fts5IntegrityMethod` omits `fts5NewTransaction(pTab)` (`fts5: checksum mismatch` on `PRAGMA integrity_check`):**
+   - **Observed:** 2/50 `crash-durability` runs failed at the end of `boot-4` with `PRAGMA integrity_check returned: ["fts5: checksum mismatch for table \"message_fts\""]` — even though the database on disk was 100% healthy when reopened in a fresh process.
+   - **Root Cause (in upstream SQLite `ext/fts5/fts5_main.c` / `sqlite3.c`):** `fts5IntegrityMethod` (the `xIntegrity` virtual-table callback invoked by `PRAGMA integrity_check`) calls `sqlite3Fts5StorageIntegrity(pTab->pStorage, 0)` **without first calling `fts5NewTransaction(pTab)`** (which calls `sqlite3Fts5IndexReset` → checks `fts5IndexDataVersion(p) != p->iStructVersion` → `fts5StructureInvalidate(p)`).
+   - **3-Step Minimal Trigger (100% native in ~55 lines of single-threaded C — no Patina, no WAL, no `wal_checkpoint`, no threads):**
+     1. Connection `c2` queries an FTS5 table, caching `pIndex->pStruct` at `data_version` V1.
+     2. Connection `c1` inserts a row into the FTS5 table, advancing `data_version` to V2.
+     3. Connection `c2` runs `PRAGMA integrity_check`: `sqlite3Fts5StorageIntegrity` scans `%_content` at V2, then `sqlite3Fts5IndexIntegrityCheck` → `fts5StructureRead(p)` blindly reuses stale `p->pStruct` from V1 → false-positive `fts5: checksum mismatch for table "docs_fts"` (SQLite 3.51.3) / `malformed inverted index for FTS5 table main.docs_fts` (SQLite 3.45.1).
+   - **3-Step Proof (verified on native SQLite 3.51.3 and 3.45.1):**
+     1. `c2` `PRAGMA integrity_check` right after `c1` `INSERT` → `fts5: checksum mismatch for table "docs_fts"`.
+     2. `c2` `INSERT INTO docs_fts(docs_fts) VALUES('integrity-check')` (routes through `fts5UpdateMethod` → `fts5NewTransaction`, invalidating stale `pStruct`) → `ok`.
+     3. `c2` `PRAGMA integrity_check` immediately after → `ok`.
+   - **Why Patina caught it:** Warming all 4 `sqlx::SqlitePool` connections cached `pStruct` on every connection, and Patina's deterministic scheduler picked a different warmed connection (`t4`) for `PRAGMA integrity_check` than the writer (`t3`).
 2. **`pread64 EIO -> SQLITE_CORRUPT` (`(code: 11) database disk image is malformed`) during `disk` sweeps:**
    - `patina inspect story` showed a single injected fault (`fs-error call=pread64 object=/work/phoenix.db errno=EIO`) during `Database::open`. SQLite can map a failed/short `pread64` during page validation to `SQLITE_CORRUPT` (11) instead of `SQLITE_IOERR` (10). The database file itself was intact.
 3. **`SQLITE_BUSY` bypassing `busy_timeout = 5s` (`BUG-004` & `BUG-006`):**
    - Documented SQLite WAL behavior (deferred `BEGIN` lock upgrade cannot wait on `busy_timeout` without deadlocking on a stale snapshot) and a real `phoenix-db` bug where `BEGIN IMMEDIATE` was omitted.
+
+---
+
+## Phase 2: SDK Instrumentation, Workspace Unification & `--buggify` Sweeps
+
+Following the Phase 1 campaign, we integrated `patina-dst` directly into the `phoenix-ide` workspace and ran a second deep-coverage pass with `--buggify` enabled across all 5 domains:
+
+### 1. `patina-dst` SDK Instrumentation (All 5 Crates)
+- Added `patina-dst` across `phoenix-tools`, `phoenix-db`, `phoenix-mcp`, `phoenix-llm`, and `phoenix-ide` (**393 SDK calls across 43 source files**):
+  - `always!` / `unreachable!` for inline safety invariants (clipboard/patch atomicity, ring-buffer bounds, SQLite sequence monotonicity & settlement stickiness, MCP HTTP/Stdio/Supervisor state machines, LLM SSE framing, runtime auth, cancel custody/inbox, run-marker lifecycle, SSE audience/init, tool-use/result pairing).
+  - `sometimes!` for liveness & branch coverage (404 session expiry, 429 retry-after, SSE reconnects, supervisor recovery/cancel races, bash cap fencing, clipboard reuse).
+  - `buggify!` / `delay!` for deterministic fault/interleaving injection (yield-before-write, ring-cap pressure, HTTP/LLM SSE chunk splitting, settlement acquire yields, stdio/supervisor mid-flight cancel windows).
+  - `emit` for structured `patina-rules` telemetry.
+- All SDK sites compile to zero-cost no-ops outside Patina.
+
+### 2. Workspace Unification
+- Bumped `rust-toolchain.toml` to `1.99.1` (matching `patina-dst` / `ephyra-patina` requirements).
+- Collapsed 5 separate sub-workspaces / 12 harness crates into **1 lean workspace-member crate (`patina-hunt/`)** containing the unified `hunt` CLI driver (`hunt <db|patch|bash|mcp|runtime>`) and 4 guests (`db_guest`, `tools_guest`, `mcp_guest`, `runtime_guest`), sharing the workspace `dst` Cargo profile (`release` + `debug-assertions` + `overflow-checks`).
+- Moved pure in-process Ephyra property tests directly into native integration test suites:
+  - `crates/phoenix-tools/tests/ephyra_props.rs`
+  - `crates/phoenix-mcp/tests/ephyra_props.rs`
+  - `crates/phoenix-llm/tests/ephyra_props.rs`
+
+### 3. Phase 2 `--buggify` & SDK Site Sweep Results
+- **0 false `always!` assertions** across all 5 instrumented crates.
+- **0 new bugs** beyond `BUG-001`..`BUG-009` and the upstream SQLite FTS5 bug.
+
+| Domain | Phase 2 `--buggify` Sweeps Run | SDK Sites Evaluated & Fired (from `patina sweep`) | Findings |
+|---|---|---|---|
+| **Patch** (`tools_guest --tool patch`) | `hunt patch {baseline,disk,crash} --buggify` + 160 `patina sweep` runs (`buggify`, `buggify,disk`, `buggify,crash`) | **14 sites** — 6 `always!` (5/5 `tools-patch-*` held 100%), 1 `buggify!` fired, 2 `delay!` fired, 1 `sometimes!` held | Known **BUG-005** only (`patch-crash-atomicity`, `no-corrupt-file-on-error`) |
+| **Bash** (`tools_guest --tool bash`) | `hunt bash {schedule,disk} --buggify` (150 tests) + 160 `patina sweep` runs (`cap`, `mixed`, `utf8`) | **18 sites** — 11 `always!` held 100%, 1 `buggify!` fired, 4 `sometimes!` held | **0** |
+| **MCP** (`mcp_guest`) | `hunt mcp {http-sched,stdio-sched,oauth-disk,oauth-crash} --buggify` (320 tests) + 608 `patina sweep` runs (`http`, `http+net`, `stdio`, `oauth-db`) | **34 sites** — 15 `always!` held 100%, 1 `buggify!` fired, 4 `delay!` fired, 13 `sometimes!` held | **0** |
+| **DB** (`db_guest`) | `hunt db {sched,clock-settlement,crash-durability,disk} --buggify` (240 tests) + 51 `patina sweep` runs (`ops`, `settlement`, `product_creation`) | **39 sites** — 10 `always!` held 100%, 5 `buggify!` fired, 2 `delay!` fired | Known upstream SQLite FTS5 bug + `pread64 EIO` only |
+| **Runtime** (`runtime_guest` + `phoenix_ide`) | `hunt runtime {sched,disk,crash,net} --buggify` (200 tests) + 34 `patina sweep` runs (`cancel+auth+net`, `steering+kill-restart`) | **57 unique sites** — 34 `always!` held 100% (`runtime-*`, `llm-sse-*`, `db-settlement-*`), 2 `buggify!` fired, 10 `delay!` fired, 11 `sometimes!` evaluated | **0** (all `disk`/`crash` signatures triaged as harness/injected-IO artifacts) |
 
 ---
 
